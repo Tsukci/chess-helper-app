@@ -40,6 +40,12 @@ from app.chess.message import Message, MessageType
 from app.chess.message_bus import message_bus
 from app.chess.border_detector import reset_border_cache
 
+def _int_region(region):
+    """mss.grab 要求坐标为整数，把区域 dict 统一四舍五入转 int，避免 float 报错"""
+    if not region:
+        return region
+    return {k: int(round(float(v))) for k, v in region.items()}
+
 # 跨平台窗口检测
 WIN32GUI_AVAILABLE = False
 _win32gui_module = None
@@ -277,7 +283,7 @@ class BoardLocator:
 
         # 1. 截取搜索区域
         with mss.mss() as sct:
-            screenshot = sct.grab(search_region)
+            screenshot = sct.grab(_int_region(search_region))
         
         # 2. 转为OpenCV格式
         img_np = np.frombuffer(screenshot.bgra, np.uint8).reshape(screenshot.height, screenshot.width, 4)
@@ -870,14 +876,19 @@ class BoardLocator:
             x, y, width, height = board_pos
             print(f"自动检测到棋盘坐标: ({x}, {y}, {width}, {height})")
         
-        # 棋盘区域
-        board_region = {'left': x, 'top': y, 'width': width, 'height': height}
+        # 棋盘区域（坐标统一转 int，供 mss 截图与配置保存）
+        board_region = {
+            'left': int(round(x)),
+            'top': int(round(y)),
+            'width': int(round(width)),
+            'height': int(round(height)),
+        }
         print(f"棋盘区域: left={x}, top={y}, width={width}, height={height}")
 
         # 截取棋盘区域的图片
         with mss.mss() as sct:
             # 棋盘
-            board_screenshot = sct.grab(board_region)
+            board_screenshot = sct.grab(_int_region(board_region))
             board_img = np.frombuffer(board_screenshot.bgra, np.uint8).reshape(board_screenshot.height, board_screenshot.width, 4)
             board_img = board_img[:, :, :3]
             cv2.imwrite(app_cache_path('board/board.png'), board_img)
@@ -930,7 +941,7 @@ class BoardLocator:
             
         if platform_type == "JJ":
             # JJ平台：基于参考尺寸计算头像位置
-            square_size = max(1, ref_width // 4)  # 防止除零
+            square_size = int(max(1, ref_width // 4))  # 防止除零，坐标取整
             upper_x = round(x, 1)
             upper_y = round(y - (0.36 * ref_height), 1)
             lower_x = round(x + (0.90 * ref_width), 1)
@@ -938,7 +949,7 @@ class BoardLocator:
                
         elif platform_type == "TT":  # TT平台
             # TT平台：基于参考尺寸计算头像位置
-            square_size = max(1, ref_width // 5)  # 防止除零
+            square_size = int(max(1, ref_width // 5))  # 防止除零，坐标取整
             upper_x = round(x - (0.30 * ref_width), 1)
             upper_y = round(y + (0.03 * ref_width), 1)
             lower_x = round(x + (1.22 * ref_width), 1)
@@ -950,16 +961,16 @@ class BoardLocator:
         
         # 计算头像区域
         avatar_regions['upper'] = {
-            'left': upper_x,
-            'top': upper_y,
+            'left': int(round(upper_x)),
+            'top': int(round(upper_y)),
             'width': square_size,
             'height': square_size
         }
         print(f"上头像区域: left={upper_x}, top={upper_y}, width={square_size}, height={square_size}")
-        
+
         avatar_regions['lower'] = {
-            'left': lower_x,
-            'top': lower_y,
+            'left': int(round(lower_x)),
+            'top': int(round(lower_y)),
             'width': square_size,
             'height': square_size
         }
@@ -973,7 +984,7 @@ class BoardLocator:
             for pos in ["upper", "lower"]:
                 rect = avatar_rects.get(pos)
                 if rect:
-                    rect_img = sct.grab(rect)
+                    rect_img = sct.grab(_int_region(rect))
                     rect_img_np = np.frombuffer(rect_img.bgra, np.uint8).reshape(rect_img.height, rect_img.width, 4)
                     rect_img_np = rect_img_np[:, :, :3]
                     cv2.imwrite(app_cache_path(f'board/avatar_{pos}_rect.png'), rect_img_np)

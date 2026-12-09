@@ -14,6 +14,13 @@ from app.chess.hash_checker import filter_stable_frame
 logger = get_logger(__name__)
 
 
+def _int_region(region):
+    """mss.grab 要求坐标为整数，把区域 dict 统一四舍五入转 int，避免 float 报错"""
+    if not region:
+        return region
+    return {k: int(round(float(v))) for k, v in region.items()}
+
+
 class ChessCaptureManager:
     """象棋捕获管理器类，负责截图、发送识别"""
     
@@ -159,7 +166,7 @@ class ChessCaptureManager:
         """
         capture_time = time.time_ns()
         with mss.mss() as sct:
-            board_screenshot = sct.grab(region)
+            board_screenshot = sct.grab(_int_region(region))
         
         # 使用全局函数处理截图
         stable_frame, curr_hash = filter_stable_frame(board_screenshot, "[capture]", force_output=force_output)
@@ -191,7 +198,7 @@ class ChessCaptureManager:
                 
                 capture_time = time.time_ns()
                 with mss.mss() as sct:
-                    board_screenshot = sct.grab(board_region)
+                    board_screenshot = sct.grab(_int_region(board_region))
                 
                 # 使用全局函数处理截图
                 stable_frame, curr_hash = filter_stable_frame(board_screenshot, "[continuous]")
