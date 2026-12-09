@@ -31,20 +31,27 @@ class ChessEngine:
         self.analysis_lock = threading.Lock()
         self.is_initialized = False
         
+    @staticmethod
+    def _resolve_engine_path(p: str) -> str:
+        """Windows 下引擎可执行文件带 .exe 后缀，做一次兼容解析"""
+        if sys.platform == "win32" and not os.path.exists(p) and os.path.exists(p + ".exe"):
+            return p + ".exe"
+        return p
+
     def _get_default_engine_path(self) -> str:
         """获取默认引擎路径"""
         from app.tools.utils import app_data_path
-        
+
         # 优先使用用户数据目录中的引擎文件
-        user_engine_path = app_data_path("Pikafish/pikafish")
+        user_engine_path = self._resolve_engine_path(app_data_path("Pikafish/pikafish"))
         if os.path.exists(user_engine_path) and os.access(user_engine_path, os.X_OK):
             return user_engine_path
-        
+
         # 备用：使用打包后的资源
-        fallback_path = resource_path("Pikafish", "src", "pikafish")
+        fallback_path = self._resolve_engine_path(resource_path("Pikafish", "src", "pikafish"))
         if os.path.exists(fallback_path):
             return fallback_path
-        
+
         # 如果都不存在，返回用户数据目录路径（用于首次复制）
         return user_engine_path
     
