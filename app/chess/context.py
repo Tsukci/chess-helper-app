@@ -120,6 +120,7 @@ class ChessContext:
     analysis_token: int = 0  # 引擎分析令牌，用于废弃过期的回调
     discard_before_timestamp: float = 0.0  # RETRY时设置，过滤在此时间之前截图的帧
     _theme: str = "light"  # 当前主题
+    _side_lock: str = "auto"  # 己方颜色锁定: auto / red / black
     
     
     def __post_init__(self):
@@ -181,6 +182,11 @@ class ChessContext:
             # 读取主题
             self._theme = config.get('theme', 'light')
             logger.info(f"主题设置为: {self._theme}")
+
+            # 读取己方颜色锁定
+            self._side_lock = config.get('side_lock', 'auto')
+            if self._side_lock not in ('auto', 'red', 'black'):
+                self._side_lock = 'auto'
             
             # 预加载当前平台的模型
             _ = self.piece_recognizer
@@ -236,6 +242,8 @@ class ChessContext:
             config['board_index'] = self.board_index
             # 保存主题
             config['theme'] = self._theme
+            # 保存己方颜色锁定
+            config['side_lock'] = self._side_lock
             
             # 获取引擎参数的副本
             with self._engine_params_lock:
@@ -405,6 +413,18 @@ class ChessContext:
                 self.engine.quit()
                 self.engine = None
     
+    @property
+    def side_lock(self) -> str:
+        """获取己方颜色锁定: auto / red / black"""
+        return self._side_lock
+
+    @side_lock.setter
+    def side_lock(self, value: str) -> None:
+        """设置己方颜色锁定并持久化"""
+        if value in ('auto', 'red', 'black'):
+            self._side_lock = value
+            self.save_config()
+
     @property
     def theme(self) -> str:
         """获取当前主题"""

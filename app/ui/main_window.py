@@ -188,6 +188,17 @@ class MainWindow(QMainWindow):
         
         self.change_theme_action = self.board_menu.addAction("更换主题")
         self.change_theme_action.triggered.connect(self.on_change_theme)
+
+        # 己方颜色锁定（自动识别 / 我是红方 / 我是黑方）
+        self.side_auto_action = self.board_menu.addAction("自动识别己方")
+        self.side_red_action = self.board_menu.addAction("我是红方")
+        self.side_black_action = self.board_menu.addAction("我是黑方")
+        for _side_action in (self.side_auto_action, self.side_red_action, self.side_black_action):
+            _side_action.setCheckable(True)
+        self.side_auto_action.triggered.connect(lambda: self.on_side_selected("auto"))
+        self.side_red_action.triggered.connect(lambda: self.on_side_selected("red"))
+        self.side_black_action.triggered.connect(lambda: self.on_side_selected("black"))
+        self._refresh_side_actions()
         
         # 创建"其他设置"按钮
         self.settings_btn = QPushButton("其他") 
@@ -821,6 +832,29 @@ class MainWindow(QMainWindow):
         new_theme = ThemeManager.toggle_theme()
         self.update_icons()
         print(f"Theme switched to: {new_theme}")
+
+    def _refresh_side_actions(self):
+        """根据当前锁定状态刷新菜单项勾选"""
+        lock = context.side_lock
+        self.side_auto_action.setChecked(lock == "auto")
+        self.side_red_action.setChecked(lock == "red")
+        self.side_black_action.setChecked(lock == "black")
+
+    def on_side_selected(self, mode: str):
+        """切换己方颜色锁定: auto / red / black"""
+        context.side_lock = mode
+        self._refresh_side_actions()
+        # 应用到当前检查器，并清空历史与锚点重新认局面
+        checker = context.get_checker()
+        if checker:
+            if mode == "red":
+                checker.is_red = True
+            elif mode == "black":
+                checker.is_red = False
+            context.reset_checker()
+        context.history.clear()
+        context.base_fen = None
+        print(f"己方颜色锁定: {mode}")
 
     def update_icons(self):
         """根据当前主题更新图标"""

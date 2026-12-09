@@ -555,7 +555,19 @@ class PositionChecker:
         if current_board is None:
             return None
         
-        self.update_side_detection(current_board)
+        # 己方颜色：被手动锁定时直接采用锁定值，否则按画面自动识别
+        side_lock = "auto"
+        try:
+            from app.chess.context import get_context
+            side_lock = get_context().side_lock
+        except Exception:
+            pass
+        if side_lock == "red":
+            self.is_red = True
+        elif side_lock == "black":
+            self.is_red = False
+        else:
+            self.update_side_detection(current_board)
 
         # 首次初始化
         if self.last_board is None:
