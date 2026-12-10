@@ -33,6 +33,7 @@ import threading
 import time
 import platform
 import logging
+import ctypes
 from app.tools.utils import app_cache_path
 from app.chess.context import context as global_context
 from app.chess.recognizer import ChessRecognizer
@@ -143,26 +144,59 @@ class BoardLocator:
             print(f"Quartz窗口检测失败: {e}")
             return []
 
+    def _window_dpi_scale(self, hwnd):
+        """获取窗口的 DPI 缩放系数（物理像素 / 逻辑点），失败时回退 1.0"""
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+            if dpi:
+                return dpi / 96.0
+        except Exception:
+            pass
+        try:
+            return ctypes.windll.user32.GetDpiForSystem() / 96.0
+        except Exception:
+            return 1.0
+
     def find_window_by_title_windows(self, keyword):
-        """使用win32gui查找窗口（Windows）"""
+        """使用win32gui查找窗口（Windows）
+
+        - 跳过最小化/不可见/离屏/过小的窗口，避免误选聊天等附带标题关键字的窗口
+        - GetWindowRect 返回逻辑点，这里按 DPI 换算成物理像素，与 mss 截图坐标一致
+        """
         if not WIN32GUI_AVAILABLE:
             return []
-            
+
         matches = []
 
         def callback(hwnd, extra):
-            if _win32gui_module.IsWindowVisible(hwnd):
-                title = _win32gui_module.GetWindowText(hwnd)
-                if keyword.lower() in title.lower():
-                    rect = _win32gui_module.GetWindowRect(hwnd)
-                    # rect格式: (left, top, right, bottom)
-                    x, y, right, bottom = rect
-                    width = right - x
-                    height = bottom - y
-                    matches.append({
-                        "title": title,
-                        "bounds": (x, y, width, height)
-                    })
+            if not _win32gui_module.IsWindowVisible(hwnd):
+                return
+            if _win32gui_module.IsIconic(hwnd):
+                return
+            title = _win32gui_module.GetWindowText(hwnd)
+            if not title:
+                return
+            # 只接受标题完全一致的窗口，排除聊天/浏览器等标题附带关键字的子串匹配
+            if title.strip().lower() != keyword.lower():
+                return
+            rect = _win32gui_module.GetWindowRect(hwnd)
+            x, y, right, bottom = rect
+            width = right - x
+            height = bottom - y
+            # 离屏（最小化还原前的负坐标）或尺寸过小，直接排除
+            if x < -100 or y < -100 or width < 100 or height < 100:
+                return
+            scale = self._window_dpi_scale(hwnd)
+            matches.append({
+                "title": title,
+                "exact": title.strip() == keyword,
+                "bounds": (
+                    int(round(x * scale)),
+                    int(round(y * scale)),
+                    int(round(width * scale)),
+                    int(round(height * scale))
+                )
+            })
 
         _win32gui_module.EnumWindows(callback, None)
         return matches
@@ -201,13 +235,14 @@ class BoardLocator:
         for p, titles in self.game_titles.items():
             for title in titles:
                 matches = self.find_window_by_title(title)
-                
+
                 if matches:
-                    score = 100  # 具体标题匹配
-                    
+                    # 精确标题匹配优先；子串匹配（聊天/浏览器附带关键字）分值较低
+                    score = 110 if matches[0].get('exact') else 60
+
                     if p == platform_name:
                         score += 10  # 优先匹配当前请求的平台
-                        
+
                     # 只取第一个匹配项（通常是最上层的）
                     match = matches[0]
                     candidates.append({
@@ -585,79 +620,43 @@ class BoardLocator:
     
     def _filter_combination(self, king, pawns, rooks):
         """
-        筛选正确位置关系的将帅兵卒车组合
-        
-        Args:
-            king: Tuple[int, int, int, str] 将/帅 (x, y, r, piece_type)
-            pawns: List[Tuple[int, int, int, str]] 兵/卒列表
-            rooks: List[Tuple[int, int, int, str]] 车列表
-        
-        Returns:
-            Dict:
-                {
-                    'king': king,
-                    'rooks': [左车, 右车] 或 [],
-                    'pawns': [左兵/卒, 右兵/卒] 或 []
-                }
+        筛选王与可用兵/卒、车组合（中局放宽对称性要求）
         """
         king_x, king_y, king_r, king_type = king
-        
-        # 1) 计算通用平均半径（使用传入的所有棋子半径：王 + 所有兵/卒 + 所有车）
+
         radii = [king_r]
         if pawns:
             radii.extend([p[2] for p in pawns])
         if rooks:
             radii.extend([r[2] for r in rooks])
-        # 避免除零，至少包含王半径
         mean_r = sum(radii) / max(1, len(radii))
-        # 保存为实例变量，供后续棋盘定位与区域计算复用
         self.piece_mean_r = mean_r
-        
+
         selected_pawns = []
         selected_rooks = []
-        
-        # 2) 兵/卒：必须至少2个。取最左与最右，要求：y大致同一行且 x对称于王
+
         if pawns and len(pawns) >= 2:
-            # 按x排序，取最左与最右
             sorted_pawns = sorted(pawns, key=lambda p: p[0])
             left_pawn = sorted_pawns[0]
-            right_pawn = sorted_pawns[-1]   
-            if left_pawn != right_pawn:
-                # 计算y大致同一行 且 x对称于王
-                left_x, left_y, _, _ = left_pawn
-                right_x, right_y, _, _ = right_pawn
-                y_ok_pawn = abs(left_y - right_y) <= 2 * mean_r
-                left_x_diff = abs(left_x - king_x)
-                right_x_diff = abs(right_x - king_x)
-                x_diff_ok_pawn = abs(left_x_diff - right_x_diff) <= 2 * mean_r and left_x_diff > 6 * mean_r and right_x_diff > 6 * mean_r
-                if y_ok_pawn and x_diff_ok_pawn:
-                    selected_pawns = [left_pawn, right_pawn]
-        
-        # 3) 车：必须恰好2个。要求：两车与王y大致同一行，且 x对称于王
-        if rooks and len(rooks) == 2:
-            rook_a, rook_b = rooks[0], rooks[1]
-            # 按x分左右
-            left_rook, right_rook = (rook_a, rook_b) if rook_a[0] <= rook_b[0] else (rook_b, rook_a)
-            # y与王同行
-            y_ok_rook = (abs(left_rook[1] - king_y) <= 2 * mean_r and
-                         abs(right_rook[1] - king_y) <= 2 * mean_r)
-            # x对称
-            left_x_diff_rook = abs(left_rook[0] - king_x)
-            right_x_diff_rook = abs(right_rook[0] - king_x)
-            x_diff_ok_rook = abs(left_x_diff_rook - right_x_diff_rook) <= 2 * mean_r and left_x_diff_rook > 6 * mean_r and right_x_diff_rook > 6 * mean_r
-            if y_ok_rook and x_diff_ok_rook:
+            right_pawn = sorted_pawns[-1]
+            if left_pawn != right_pawn and abs(left_pawn[1] - right_pawn[1]) <= 3 * mean_r:
+                selected_pawns = [left_pawn, right_pawn]
+
+        if rooks and len(rooks) >= 2:
+            sorted_rooks = sorted(rooks, key=lambda r: r[0])
+            left_rook = sorted_rooks[0]
+            right_rook = sorted_rooks[-1]
+            if abs(left_rook[1] - king_y) <= 3 * mean_r or abs(right_rook[1] - king_y) <= 3 * mean_r:
                 selected_rooks = [left_rook, right_rook]
-                
-        if not selected_rooks and not selected_pawns:
-            error_msg = "缺少定位棋子组合"
-            raise CombsError(error_msg)
-        
+        elif rooks:
+            selected_rooks = [rooks[0]]
+
         return {
             'king': king,
             'rooks': selected_rooks,
             'pawns': selected_pawns
         }
-    
+
     def _locate_board_from_combs(self):
         """
         根据兵卒组合计算棋盘坐标和尺寸
@@ -704,70 +703,36 @@ class BoardLocator:
                 all_radii.extend([r[2] for r in red_rooks])
             mean_r = sum(all_radii) / max(1, len(all_radii))
 
-        # 2. 计算每侧的"王+车"y平均值
-        black_y_candidates = [black_king[1]]
-        if black_rooks:
-            black_y_candidates.extend([r[1] for r in black_rooks])
-        black_y_avg = sum(black_y_candidates) / max(1, len(black_y_candidates))
+        # 2. 将帅位于各自底线九宫中路（第4列）；中局车可能已移动，
+        #    不能用车的纵坐标参与底线平均，直接以将帅坐标为准
+        black_ky = black_king[1]
+        red_ky = red_king[1]
+        king_vertical_distance = abs(black_ky - red_ky)
+        cell = king_vertical_distance / 9.0 if king_vertical_distance > 0 else mean_r * 2
 
-        red_y_candidates = [red_king[1]]
-        if red_rooks:
-            red_y_candidates.extend([r[1] for r in red_rooks])
-        red_y_avg = sum(red_y_candidates) / max(1, len(red_y_candidates))
+        # 棋盘几何：9 路纵线、10 路横线，格子按正方形估算。
+        # 将帅居中于第4列/各自底线，外框到边线再留半格余量。
+        king_cx = (black_king[0] + red_king[0]) / 2.0
+        board_x = round(king_cx - 4.5 * cell, 1)
+        board_y = round(min(black_ky, red_ky) - cell / 2, 1)
+        board_width = round(9 * cell, 1)
+        board_height = round(10 * cell, 1)
 
-        # 3. 计算board_y（取较高侧的平均y）
-        higher_side_y = min(black_y_avg, red_y_avg)  # y坐标向下为正
-        # 4. 计算board_height（两侧平均y的垂直距离）
-        king_vertical_distance = abs(black_y_avg - red_y_avg)
-
-        # 计算并在计算时保留一位小数
-        board_y = round(higher_side_y - king_vertical_distance / 18, 1)
-        board_height = round(king_vertical_distance + king_vertical_distance / 9, 1)
-
-        # 5. 计算board_width（使用可用的水平跨度）
+        # 兵/车水平跨度仅作头像位置参考，不再用于推算棋盘外边界
         spans = []
-        # 兵/卒的水平跨度
         if black_pawns and len(black_pawns) >= 2:
-            black_pawn_span = abs(black_pawns[1][0] - black_pawns[0][0])
-            spans.append(black_pawn_span)
+            spans.append(abs(black_pawns[1][0] - black_pawns[0][0]))
         if red_pawns and len(red_pawns) >= 2:
-            red_pawn_span = abs(red_pawns[1][0] - red_pawns[0][0])
-            spans.append(red_pawn_span)
-        
-        # 车的水平跨度
+            spans.append(abs(red_pawns[1][0] - red_pawns[0][0]))
         if black_rooks and len(black_rooks) >= 2:
-            black_rook_span = abs(black_rooks[1][0] - black_rooks[0][0])
-            spans.append(black_rook_span)
+            spans.append(abs(black_rooks[1][0] - black_rooks[0][0]))
         if red_rooks and len(red_rooks) >= 2:
-            red_rook_span = abs(red_rooks[1][0] - red_rooks[0][0])
-            spans.append(red_rook_span)
-        
+            spans.append(abs(red_rooks[1][0] - red_rooks[0][0]))
         avg_span = sum(spans) / max(1, len(spans))
-        
-        # 如果spans为空，使用默认值
-        if not spans:
-            raise CombsError("缺少定位棋子, 无法确定棋盘宽度")
-
-        # 6. 计算board_x（最左兵/车x的平均值）
-        x_candidates = []
-        if black_pawns:
-            x_candidates.append(min(p[0] for p in black_pawns))
-        if red_pawns:
-            x_candidates.append(min(p[0] for p in red_pawns))
-        if black_rooks:
-            x_candidates.append(min(r[0] for r in black_rooks))
-        if red_rooks:
-            x_candidates.append(min(r[0] for r in red_rooks))
-        # 最左x坐标
-        leftmost_x = sum(x_candidates) / max(1, len(x_candidates))
-        
-        # 计算并在计算时保留一位小数
-        board_x = round(leftmost_x - avg_span / 16, 1)
-        board_width = round(avg_span + avg_span / 8, 1)
 
         # 保存参考距离，供后续计算头像位置使用
         self.base_height = king_vertical_distance
-        self.base_width = avg_span
+        self.base_width = board_width if not spans else avg_span
         self.base_radius = mean_r
         print(f"已保存参考距离 - 将帅垂直距离: {king_vertical_distance:.1f}, 平均跨度: {self.base_width:.1f}")
 
@@ -776,11 +741,8 @@ class BoardLocator:
         print(f"  平均半径: {mean_r:.1f}")
         print(f"  黑将位置: ({black_king[0]}, {black_king[1]})")
         print(f"  红帅位置: ({red_king[0]}, {red_king[1]})")
-        print(f"  黑侧平均y: {black_y_avg:.1f}")
-        print(f"  红侧平均y: {red_y_avg:.1f}")
-        print(f"  较高侧y坐标: {higher_side_y:.1f}")
+        print(f"  单格尺寸: {cell:.1f}")
         print(f"  将帅垂直距离: {king_vertical_distance:.1f}")
-        print(f"  最左x坐标: {leftmost_x:.1f}")
         print(f"  平均跨度: {avg_span if spans else 8 * mean_r:.1f}")
         print(f"  棋盘坐标: ({board_x:.1f}, {board_y:.1f})")
         print(f"  棋盘尺寸: {board_width:.1f} x {board_height:.1f}")
@@ -1051,8 +1013,24 @@ class BoardLocator:
                             print("棋盘定位成功(使用保存的手动坐标)")
                             msg = "棋盘定位成功"
                         else:
-                            # 没有手动坐标，重新抛出异常
-                            raise
+                            # 3. 兜底：复用配置中已保存的棋盘区域（中局棋子组合不对称时，自动定位可能失败）
+                            saved_region = None
+                            try:
+                                plat = self.context.get_platform(self.context.platform)
+                                saved_region = plat.regions.get("board") if plat else None
+                            except Exception:
+                                saved_region = None
+                            if saved_region and all(k in saved_region for k in ("left", "top", "width", "height")):
+                                fallback = (
+                                    saved_region["left"], saved_region["top"],
+                                    saved_region["width"], saved_region["height"]
+                                )
+                                self.update_board_and_avatars_regions(coords=fallback)
+                                print("棋盘定位成功(复用已保存的棋盘区域)")
+                                msg = "棋盘定位成功"
+                            else:
+                                # 没有可用坐标，重新抛出异常
+                                raise
             
             # 发送成功消息
             message_bus.publish_status(msg)
