@@ -452,6 +452,20 @@ class PositionChecker:
         
         return True
 
+    def _board_orientation(self, board, fallback=None):
+        """Screen orientation (red at bottom?) derived from king rows, not from our
+        locked side: JJ flips the board between rounds while side_lock stays fixed."""
+        red_row = black_row = None
+        for i, row in enumerate(board or []):
+            for c in row:
+                if c == 'K':
+                    red_row = i
+                elif c == 'k':
+                    black_row = i
+        if red_row is not None and black_row is not None:
+            return red_row > black_row
+        return fallback if fallback is not None else self.is_red
+
     def check_position_changes(self, a1, a2, is_red_at_bottom):
         """
         分析两个局面之间的变化
@@ -576,6 +590,15 @@ class PositionChecker:
         else:
             self.update_side_detection(current_board)
 
+        # JJ 每轮随机分配红黑，但玩家始终在画面下方：双方将帅可见时，
+        # 下方颜色即我方颜色，手动锁定只作为将帅缺失时的兜底，否则轮次判断自相矛盾。
+        orient = self._board_orientation(current_board, None)
+        if orient is not None and self.is_red != orient:
+            if getattr(self, '_last_orient_log', None) != orient:
+                logger.info(f"Side auto-correct from board: is_red={orient} (bottom side is us)")
+                self._last_orient_log = orient
+            self.is_red = orient
+
         # 首次初始化
         if self.last_board is None:
             self.last_board = [row[:] for row in (self.START_RED if self.is_red else self.START_BLACK)]
@@ -584,7 +607,7 @@ class PositionChecker:
             # 但不影响，后续第一次识别时会全是 cache miss，从而全量识别
         
         # 0. 全面分析局面变化
-        result = self.check_position_changes(self.last_board, current_board, self.is_red)
+        result = self.check_position_changes(self.last_board, current_board, self._board_orientation(current_board))
         
         # 在应用任何更新前，先备份当前状态
         self._backup_last_board = [row[:] for row in self.last_board]
@@ -666,7 +689,7 @@ class PositionChecker:
         if "重置" in count_msg:
              return BoardStatus(is_multi_step=True, step_info={}, message=count_msg)
         
-        position_valid, position_msg = self.check_pieces_position(current_board, self.is_red)
+        position_valid, position_msg = self.check_pieces_position(current_board, self._board_orientation(current_board))
         if not position_valid:
             return BoardStatus(is_illegal_board=True, message=position_msg)
         

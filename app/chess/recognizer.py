@@ -155,6 +155,7 @@ class ChessRecognizer:
         positions = []  # 与 crops 对应，存 (i, j)
         conf_map = {}
         probs_map = {}
+        cell_boxes = {}  # (i,j) -> (x1,y1,x2,y2,cut_radius) 供字色先验取像素
         
         # 统计增量识别效果
         cached_count = 0
@@ -185,6 +186,7 @@ class ChessRecognizer:
                 x2 = adjusted_center_x + cut_radius
                 y2 = adjusted_center_y + cut_radius
                 piece_img = resized_img[y1:y2, x1:x2]
+                cell_boxes[(i, j)] = (x1, y1, x2, y2, cut_radius)
                 
                 # 计算当前格子的哈希
                 curr_hash = compute_image_hash(piece_img)
@@ -268,6 +270,12 @@ class ChessRecognizer:
 
         # 将帅唯一性与九宫约束：选中光环等 UI 特效可能把普通子误判成将帅，
         # 被拒绝的格子回退到概率最高的非将帅类别，避免整盘被判非法/结算。
+        # 字色先验：深红皮肤下模型的红/黑判断会逐帧翻转，但棋子字色像素分离度极高
+        # （红字 red≈0.13-0.27、黑字 dark≈0.09-0.27），用像素证据纠正颜色位。
+        pieceArray = self._apply_color_prior(pieceArray, resized_img, cell_boxes)
+        # 几何非法位置（士/象/兵出现在规则不可能到达的格）必为误判，直接清空，
+        # 避免增量缓存把一次误判锁死成永久非法局面。
+        pieceArray = self._sanitize_positions(pieceArray, probs_map, details)
         pieceArray = self._sanitize_kings(pieceArray, conf_map, probs_map, details)
         pieceArray = self._sanitize_counts(pieceArray, conf_map, probs_map, details)
 
@@ -303,6 +311,100 @@ class ChessRecognizer:
     KING_CLASSES = ('k', 'K')
     PALACE_ROWS = (0, 1, 2, 7, 8, 9)
     PALACE_COLS = (3, 4, 5)
+
+    def reset_cache(self):
+        """Clear incremental cache so every cell is re-predicted next frame."""
+        self.last_grid_hashes = None
+        self.last_board_array = None
+        self.last_marker_coords = None
+
+    def _apply_color_prior(self, pieceArray, resized_img, cell_boxes):
+        """Correct red/black case using glyph pixel color, which separates cleanly
+        on dark skins where the CNN color decision flips frame to frame."""
+        import numpy as np
+        for (i, j), box in cell_boxes.items():
+            cls = pieceArray[i][j]
+            if cls in ('-', '.', 'covered') or not cls:
+                continue
+            x1, y1, x2, y2, radius = box
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            r_in = max(8, int(radius * 0.6))
+            crop = resized_img[max(0, cy - r_in):cy + r_in, max(0, cx - r_in):cx + r_in]
+            if crop.size == 0:
+                continue
+            px = crop.astype(int)
+            b, g, r = px[:, :, 0], px[:, :, 1], px[:, :, 2]
+            red = float(((r > 140) & (r - g > 60) & (r - b > 50)).mean())
+            dark = float(((r < 100) & (g < 90) & (b < 90)).mean())
+            if red > 0.06 and red > 1.5 * dark:
+                pieceArray[i][j] = cls.upper()
+            elif dark > 0.05 and dark > 1.5 * red:
+                pieceArray[i][j] = cls.lower()
+        return pieceArray
+
+    def _sanitize_positions(self, pieceArray, probs_map, details):
+        """Drop pieces sitting on rule-impossible squares (advisor/bishop/pawn/king
+        geometry). Such readings are always misrecognitions; keeping them locks the
+        board into a permanent illegal state via the incremental cache."""
+        rows = len(pieceArray)
+        cols = len(pieceArray[0]) if rows else 0
+        kings = [(i, j) for i in range(rows) for j in range(cols)
+                 if pieceArray[i][j] in ('k', 'K')]
+        if len(kings) != 2:
+            return pieceArray
+        red_bottom = None
+        for (i, j) in kings:
+            if pieceArray[i][j] == 'K':
+                red_bottom = i > 4
+        if red_bottom is None:
+            return pieceArray
+        for i in range(rows):
+            for j in range(cols):
+                cls = pieceArray[i][j]
+                if cls in ('-', '.', 'covered') or not cls:
+                    continue
+                base = cls.lower()
+                is_red = cls.isupper()
+                ok = True
+                if base in ('a', 'k'):
+                    ok = j in (3, 4, 5) and (i >= 7 if is_red == red_bottom else i <= 2)
+                elif base == 'b':
+                    ok = (i >= 5 if is_red == red_bottom else i <= 4) and j in (0, 2, 4, 6, 8)
+                elif base == 'p':
+                    ok = (i <= 6 if is_red == red_bottom else i >= 3)
+                if not ok:
+                    # 回退到概率最高且几何合法的类别，避免直接把真实棋子丢成空格
+                    replacement = '-'
+                    probs = probs_map.get((i, j))
+                    if probs:
+                        class_map = self.context.piece_recognizer.class_map
+                        order = sorted(range(len(probs)), key=lambda k: -probs[k])
+                        for k in order:
+                            cand = class_map[str(k)]
+                            if not cand or cand in ('-', '.', 'covered', 'k', 'K'):
+                                continue
+                            cb = cand.lower()
+                            cr = cand.isupper()
+                            if cb in ('a',):
+                                cok = j in (3, 4, 5) and (i >= 7 if cr == red_bottom else i <= 2)
+                            elif cb == 'b':
+                                cok = (i >= 5 if cr == red_bottom else i <= 4) and j in (0, 2, 4, 6, 8)
+                            elif cb == 'p':
+                                cok = (i <= 6 if cr == red_bottom else i >= 3)
+                            else:
+                                cok = True
+                            if cok:
+                                replacement = cand
+                                break
+                    details.append(RecognitionDetail(
+                        type=RecognitionErrorType.LOW_CONFIDENCE,
+                        position=(i, j),
+                        message=f"几何非法位置回退: {cls} -> {replacement} at ({i},{j})",
+                        confidence=0.0,
+                        piece_type=cls
+                    ))
+                    pieceArray[i][j] = replacement
+        return pieceArray
 
     def _sanitize_kings(self, pieceArray, conf_map, probs_map, details):
         """Enforce one king per side inside a palace; reclassify rejected cells

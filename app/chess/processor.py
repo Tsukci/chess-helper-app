@@ -12,6 +12,43 @@ import threading, queue, time
 
 logger = get_logger(__name__)
 
+# 时域锁存：深红皮肤下单帧识别会在两个变体间跳变（颜色翻/光环呼吸），
+# 逐帧喂给 checker 会导致轮次判断反复翻转、界面不停刷新。
+# 只有"同一新画面连续出现 2 帧"才切换锁存状态；单帧误判与交替抖动永远不被采纳，
+# 真实走棋在连续 2 帧确认后一次性生效（延迟约 0.4-0.6 秒）。
+_VOTE_LOCK = threading.Lock()
+_VOTE_STATE = None
+_VOTE_PEND = None
+_VOTE_COUNT = 0
+
+
+def _temporal_vote(board, massive):
+    global _VOTE_STATE, _VOTE_PEND, _VOTE_COUNT
+    if board is None or massive:
+        with _VOTE_LOCK:
+            _VOTE_STATE = None
+            _VOTE_PEND = None
+            _VOTE_COUNT = 0
+        return board
+    with _VOTE_LOCK:
+        if _VOTE_STATE is None:
+            _VOTE_STATE = [row[:] for row in board]
+            return board
+        if board == _VOTE_STATE:
+            _VOTE_PEND = None
+            _VOTE_COUNT = 0
+            return [row[:] for row in _VOTE_STATE]
+        if _VOTE_PEND is not None and board == _VOTE_PEND:
+            _VOTE_COUNT += 1
+        else:
+            _VOTE_PEND = [row[:] for row in board]
+            _VOTE_COUNT = 1
+        if _VOTE_COUNT >= 2:
+            _VOTE_STATE = [row[:] for row in board]
+            _VOTE_PEND = None
+            _VOTE_COUNT = 0
+        return [row[:] for row in _VOTE_STATE]
+
 
 @dataclass
 class BoardAnalysisState:
@@ -105,6 +142,13 @@ class ChessProcess:
         board_array, marker_coords, grid_hashes, details = self.recognizer.recognize_piece_from_grid(
             img, x_array, y_array
         )
+
+        # 时域投票稳定化（巨大变化/结算帧 bypass 并清空窗口）
+        from app.chess.recognizer import RecognitionErrorType
+        _massive = bool(details) and any(
+            d.type == RecognitionErrorType.MASSIVE_CHANGE for d in details
+        )
+        board_array = _temporal_vote(board_array, _massive)
 
         # 处理识别过程中的详情/警告
         is_massive_change = False
@@ -254,9 +298,15 @@ class ChessProcess:
 
     def _handle_illegal_board(self, state):
         status = state.board_status
+        if status is not None and not status.is_illegal_board:
+            self._illegal_storm_start = None
         if status is not None:
             message = status.message
             logger.warning(f"转入非法状态处理，原因: {message}")
+            if status.is_illegal_board and state.board_array:
+                logger.debug("非法局面数组: " + " / ".join(
+                    "".join(c if c != '-' else '.' for c in row) for row in state.board_array
+                ) + f" | is_red={self.checker.is_red}")
             
             # --- 强制同步逻辑 ---
             # 只要是连续非法，无论原因是什么，都进行计数
@@ -276,6 +326,19 @@ class ChessProcess:
             if self.checker.consecutive_drops > threshold:
                 # 非法局面（棋子数量/位置非法）不能强制同步
                 if status.is_illegal_board:
+                    now = time.time()
+                    start = getattr(self, '_illegal_storm_start', None)
+                    if start is None:
+                        self._illegal_storm_start = now
+                    elif now - start > 6.0:
+                        # 增量缓存/锁存可能把一次误判锁死；超时后全量重识别自救
+                        logger.warning("非法局面持续超过6秒，清空识别缓存与锁存重新识别")
+                        try:
+                            self.recognizer.reset_cache()
+                        except Exception as e:
+                            logger.debug(f"reset cache failed: {e}")
+                        _temporal_vote(None, True)
+                        self._illegal_storm_start = now
                     logger.debug(f"拒绝强制同步(非法局面)，继续重试。: {message}")
                     self.context.discard_before_timestamp = time.time()
                     message_bus.publish(Message(MessageType.RETRY_CAPTURE, message))
