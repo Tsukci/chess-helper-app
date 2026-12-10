@@ -136,7 +136,7 @@ class ChessProcess:
         # 识别棋盘和棋子
         platform = self.context.get_platform(self.context.platform)
         coords = getattr(platform, 'board_coords', {}) or {}
-        x_array = coords.get("x", [])
+        x_array = list(coords.get("x", []))
         y_array = coords.get("y", [])
 
         board_array, marker_coords, grid_hashes, details = self.recognizer.recognize_piece_from_grid(

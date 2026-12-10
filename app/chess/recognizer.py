@@ -120,18 +120,25 @@ class ChessRecognizer:
 
         # 预处理
         resized_img, gray = self.preprocess_image(img)
+        resized_img = self._mask_hint_overlay(resized_img)
+
+        # 边缘格（首末行/列）的棋子中心估计偏差最大，且裁剪会被图像边界截断，
+        # 导致最左/最右兵卒经常漏识别。外扩填充边界并放大边缘裁剪半径，保证整圆入镜。
+        pad = 48
+        resized_img = cv2.copyMakeBorder(resized_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
 
         # 固定坐标是按 800x900 画布标定的；这里按实际画布宽高换算。
-        # 纵向把首末点对齐上下对称边距，避免底排棋子中心被固定坐标抬高、裁掉下半圆。
-        h_res = resized_img.shape[0]
-        w_res = resized_img.shape[1]
+        # 注意：必须用未填充的原始尺寸换算，再加 pad 偏移；若用填充后尺寸换算，
+        # 格点会被整体拉伸（底排/右列偏移可达数十像素），导致大面积漏识别。
+        h_res = resized_img.shape[0] - 2 * pad
+        w_res = resized_img.shape[1] - 2 * pad
         y0, yN = y_array[0], y_array[-1]
         y_margin = y0 / 900.0
         def _y_center(i):
             frac = (y_array[i] - y0) / (yN - y0) if yN > y0 else 0.0
-            return int(round(y_margin * h_res + frac * (1 - 2 * y_margin) * h_res))
+            return int(round(y_margin * h_res + frac * (1 - 2 * y_margin) * h_res)) + pad
         def _x_center(j):
-            return int(round(x_array[j] / 800.0 * w_res))
+            return int(round(x_array[j] / 800.0 * w_res)) + pad
 
         # 初始化结果数组
         pieceArray = [["-"] * len(x_array) for _ in range(len(y_array))]
@@ -172,6 +179,10 @@ class ChessRecognizer:
             for j in range(len(x_array)):
                 center_x = _x_center(j)
                 center_y = _y_center(i)
+                # 左缘两列的标定中心与真实棋子中心常有 10~30px 偏差（皮肤/窗口边距差异），
+                # 用棋子圆盘奶油色占比在 ±24px 内搜索最佳水平中心，避免最左兵卒漏识别。
+                if j in (0, 1):
+                    center_x = self._snap_edge_center(resized_img, center_x, center_y)
                 # 计算当前位置的切割半径
                 if j == 0:
                     x_radius = (x_array[j+1] - x_array[j]) // 2
@@ -186,6 +197,8 @@ class ChessRecognizer:
                 else:
                     y_radius = min((y_array[i] - y_array[i-1]) // 2, (y_array[i+1] - y_array[i]) // 2)
                 cut_radius = int((x_radius + y_radius) // 2 * 0.95)
+                if i in (0, len(y_array) - 1) or j in (0, len(x_array) - 1):
+                    cut_radius = int(cut_radius * 1.25)
                 adjusted_center_x = max(cut_radius, min(resized_img.shape[1] - 1 - cut_radius, center_x))
                 adjusted_center_y = max(cut_radius, min(resized_img.shape[0] - 1 - cut_radius, center_y))
                 x1 = adjusted_center_x - cut_radius
@@ -324,6 +337,41 @@ class ChessRecognizer:
         self.last_grid_hashes = None
         self.last_board_array = None
         self.last_marker_coords = None
+
+    @staticmethod
+    def _snap_edge_center(img, cx, cy, span=24, step=8, half=30):
+        """Pick the horizontal offset whose window holds the most disc-cream pixels."""
+        h, w = img.shape[:2]
+        y1, y2 = max(0, cy - half), min(h, cy + half)
+        best_cx, best_score = cx, -1.0
+        for dx in range(-span, span + 1, step):
+            x1, x2 = max(0, cx + dx - half), min(w, cx + dx + half)
+            if x2 - x1 < 10 or y2 - y1 < 10:
+                continue
+            win = img[y1:y2, x1:x2].astype(np.int16)
+            b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
+            cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
+            score = float(cream.mean())
+            if score > best_score:
+                best_score, best_cx = score, cx + dx
+        return best_cx if best_score > 0.10 else cx
+
+    def _mask_hint_overlay(self, img):
+        """JJ draws green move-hint dots and bright pink/red rings when a piece
+        is selected; they cover discs and empty points and wreck classification.
+        Replace those saturated hint colors with a local background estimate."""
+        b = img[:, :, 0].astype(np.int16)
+        g = img[:, :, 1].astype(np.int16)
+        r = img[:, :, 2].astype(np.int16)
+        green = (g > 140) & (g - r > 50) & (g - b > 40)
+        pink = (r > 190) & (r - g > 70) & (b > 60) & (g > 50)
+        mask = (green | pink).astype(np.uint8)
+        if int(mask.sum()) < 20:
+            return img
+        bg = cv2.medianBlur(img, 31)
+        out = img.copy()
+        out[mask > 0] = bg[mask > 0]
+        return out
 
     def scene_has_pieces(self, img):
         """True when the captured scene actually contains board/piece colors.

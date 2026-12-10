@@ -1051,11 +1051,13 @@ class BoardLocator:
             self.base_window_bounds = None
 
         if self.context.platform == 'JJ':
-            # 经验比例：按成功定位实测，棋盘约占窗口宽 90.7%、高 55.3%，左留 5.0%、上留 24.4%
+            # 经验比例：按成功定位实测，棋盘约占窗口宽 92.7%、高 55.3%，左留 3.0%、上留 24.4%。
+            # 左边距必须小于最左列棋子半径占比，否则第 0 列圆盘被区域边界裁掉半个，
+            # 填充也补不回真实像素，导致最左兵/卒/车长期漏识别。
             return {
-                'left': int(round(w['left'] + 0.050 * w['width'])),
+                'left': int(round(w['left'] + 0.030 * w['width'])),
                 'top': int(round(w['top'] + 0.244 * w['height'])),
-                'width': int(round(0.907 * w['width'])),
+                'width': int(round(0.927 * w['width'])),
                 'height': int(round(0.553 * w['height'])),
             }
 
