@@ -94,6 +94,15 @@ class ChessEngine:
                 self.is_initialized = False
                 return False
     
+    def _ensure_alive(self) -> bool:
+        """引擎进程意外退出时自动重启，避免后续分析全部空等超时"""
+        if self.process is not None and self.process.poll() is None:
+            return True
+        logger.warning("引擎进程已退出，尝试自动重启")
+        self.process = None
+        self.is_initialized = False
+        return self.start()
+
     def _initialize_engine(self):
         """初始化引擎设置"""
         self._send_command('uci')
@@ -206,6 +215,8 @@ class ChessEngine:
         """
         if not self.is_initialized:
             raise RuntimeError("引擎未初始化")
+        if not self._ensure_alive():
+            return None, '', []
         
         # 尝试获取分析锁
         # 如果获取失败，说明有其他线程正在分析，发送stop尝试中断它
@@ -242,6 +253,13 @@ class ChessEngine:
 
             self._position(fen_string, use_startpos=use_startpos, moves=moves)
             lines, best_move, pvs = self._go(param, value)
+
+            # 引擎在分析中崩溃：重启后重试一次，而不是报"未返回有效着法"
+            if not lines and (self.process is None or self.process.poll() is not None):
+                logger.warning("引擎在分析中退出，重启后重试一次")
+                if self._ensure_alive():
+                    self._position(fen_string, use_startpos=use_startpos, moves=moves)
+                    lines, best_move, pvs = self._go(param, value)
 
             # 恢复 MultiPV 为 1 (以免影响后续正常思考)
             if multipv > 1:

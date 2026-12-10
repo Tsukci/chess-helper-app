@@ -264,6 +264,16 @@ class ChessProcess:
             logger.debug(f"连续丢帧计数: {self.checker.consecutive_drops}")
 
             if self.checker.consecutive_drops > 2:
+                # 识别抖动会让数组在两个变体间跳变；优先等连续两帧相同再同步，
+                # 长时间不稳定时放宽阈值，避免永久卡死
+                arr = state.board_array
+                prev = getattr(self, '_last_illegal_array', None)
+                self._last_illegal_array = [r[:] for r in arr] if arr else None
+                same_as_prev = prev is not None and arr is not None and prev == arr
+                threshold = 2 if same_as_prev else 6
+            else:
+                threshold = 2
+            if self.checker.consecutive_drops > threshold:
                 # 非法局面（棋子数量/位置非法）不能强制同步
                 if status.is_illegal_board:
                     logger.debug(f"拒绝强制同步(非法局面)，继续重试。: {message}")
@@ -375,6 +385,50 @@ class ChessProcess:
             fen_str, all_moves, state, callback
         )
 
+    @staticmethod
+    def _fen_plausible(fen):
+        rows = fen.split()[0].split('/')
+        if len(rows) != 10:
+            return False
+        board = []
+        for r in rows:
+            row = []
+            for ch in r:
+                if ch.isdigit():
+                    row.extend(['-'] * int(ch))
+                else:
+                    row.append(ch)
+            if len(row) != 9:
+                return False
+            board.append(row)
+        counts = {}
+        for i, row in enumerate(board):
+            for c in row:
+                if c == '-':
+                    continue
+                counts[c] = counts.get(c, 0) + 1
+                if c in 'pP' and i in (0, 9):
+                    return False
+        maxc = {'r': 2, 'n': 2, 'b': 2, 'a': 2, 'k': 1, 'c': 2, 'p': 5,
+                'R': 2, 'N': 2, 'B': 2, 'A': 2, 'K': 1, 'C': 2, 'P': 5}
+        for c, n in counts.items():
+            if n > maxc.get(c, 0):
+                return False
+        if counts.get('k') != 1 or counts.get('K') != 1:
+            return False
+        rk = bk = None
+        for i, row in enumerate(board):
+            for j, c in enumerate(row):
+                if c == 'K':
+                    rk = (i, j)
+                elif c == 'k':
+                    bk = (i, j)
+        if rk and bk and rk[1] == bk[1]:
+            lo, hi = sorted((rk[0], bk[0]))
+            if all(board[i][rk[1]] == '-' for i in range(lo + 1, hi)):
+                return False
+        return True
+
     def _get_engine_move(self, fen_str, moves, state, callback, is_newgame_override=False) -> BoardAnalysisState:
         # 获取引擎着法 (异步多线程版)
         
@@ -409,6 +463,12 @@ class ChessProcess:
         logger.debug(f"  EngineFEN: {engine_fen if engine_fen else 'startpos'}")
         logger.debug(f"  VerifyFEN: {verify_fen}")
         logger.debug(f"  Moves: {moves}")
+
+        # 识别错误可能产出不合法 FEN（缺将帅/兵在底线/子数超限/白脸将），
+        # 送给引擎会导致崩溃或 (none)；这里先校验，不合法就静默跳过本轮分析
+        if engine_fen and not self._fen_plausible(engine_fen):
+            logger.debug(f"跳过引擎分析: FEN 不合法 {engine_fen}")
+            return BoardAnalysisState()
         
         # 4. 定义后台任务
         def run_analysis():
