@@ -117,6 +117,12 @@ class PositionChecker:
                 logger.debug("识别失败，保持结算画面状态")
                 return True
             return False
+
+        # 空棋盘（对局结束清盘/未开局）直接视为结算画面，避免非法局面重试风暴
+        if all(piece == '-' for row in board_array for piece in row):
+            self.in_settlement_screen = True
+            logger.debug("空棋盘，进入结算画面状态")
+            return True
         
         # 快速路径：既没有巨大变化，也不在结算状态，无需检测
         if not is_massive_change and not self.in_settlement_screen:
