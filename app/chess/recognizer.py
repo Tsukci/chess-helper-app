@@ -438,7 +438,9 @@ class ChessRecognizer:
                 if base in ('a', 'k'):
                     ok = j in (3, 4, 5) and (i >= 7 if is_red == red_bottom else i <= 2)
                 elif base == 'b':
-                    ok = (i >= 5 if is_red == red_bottom else i <= 4) and j in (0, 2, 4, 6, 8)
+                    # 象只能落在本方半区的 0/2/4 或 5/7/9 行（斜走两步的奇偶格），
+                    # 用 i<=4 / i>=5 会放行第 1/3 行等非法点，导致非法局面死循环。
+                    ok = i in ((5, 7, 9) if is_red == red_bottom else (0, 2, 4)) and j in (0, 2, 4, 6, 8)
                 elif base == 'p':
                     ok = (i <= 6 if is_red == red_bottom else i >= 3)
                 if not ok:
@@ -457,7 +459,7 @@ class ChessRecognizer:
                             if cb in ('a',):
                                 cok = j in (3, 4, 5) and (i >= 7 if cr == red_bottom else i <= 2)
                             elif cb == 'b':
-                                cok = (i >= 5 if cr == red_bottom else i <= 4) and j in (0, 2, 4, 6, 8)
+                                cok = i in ((5, 7, 9) if cr == red_bottom else (0, 2, 4)) and j in (0, 2, 4, 6, 8)
                             elif cb == 'p':
                                 cok = (i <= 6 if cr == red_bottom else i >= 3)
                             else:
