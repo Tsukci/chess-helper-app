@@ -327,6 +327,17 @@ class MainWindow(QMainWindow):
         
         # 启动时执行一次平台检测（延迟执行以确保窗口完全加载），并强制显示结果，未检测到则开启轮询
         QTimer.singleShot(100, lambda: self.check_platform_change(notify_always=True, schedule_next=True))
+        # 检测到游戏窗口后自动开始分析，免去每次手动点开始
+        QTimer.singleShot(1500, self._auto_start_if_game_present)
+
+    def _auto_start_if_game_present(self):
+        if self.is_running:
+            return
+        try:
+            if self.platform_detector.find_game_window(context.platform):
+                self.on_start()
+        except Exception:
+            pass
 
     def check_platform_change(self, notify_always=False, schedule_next=False):
         """

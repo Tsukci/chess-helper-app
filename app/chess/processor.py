@@ -131,8 +131,12 @@ class ChessProcess:
                 if d.type == RecognitionErrorType.MARKER_MISSING:
                      is_start_red = (board_array == self.checker.START_RED)
                      is_start_black = (board_array == self.checker.START_BLACK)
-                     if is_start_red or is_start_black:
-                         logger.debug("忽视开局无标记警告")
+                     # 标记只是辅助验证：将帅齐全的局面即使无标记也放行，
+                     # 否则 JJ 中局不显示 '.' 标记时会无限丢帧
+                     kings_ok = (sum(r.count('k') for r in board_array) == 1
+                                 and sum(r.count('K') for r in board_array) == 1)
+                     if is_start_red or is_start_black or kings_ok:
+                         logger.debug("忽视无标记警告(开局或局面完整)")
                          continue  
                 
                 # 低置信度情形，已经填充最佳猜测，允许通过，让后续的校验来判断
