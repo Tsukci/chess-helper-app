@@ -64,8 +64,16 @@ class ChessProcess:
         history_moves = self.history.get_moves_str() if self.history else ""
         with self.context._checker_lock:
             # 2.1 结算画面检测（包括 board=None 的情况）
+            was_settlement = self.checker.in_settlement_screen
             if self.checker.check_settlement(board, is_massive_change):
                 return BoardAnalysisState(timestamp=capture_time, is_settlement_screen=True)
+            if was_settlement and board is not None:
+                # board reappeared after settlement: re-anchor to the live window
+                try:
+                    from app.chess.board_locator import BoardLocator
+                    BoardLocator().handle_locating_board_tasks()
+                except Exception as e:
+                    logger.debug(f"re-locate after settlement failed: {e}")
             
             # 识别失败且不在结算状态，直接返回
             if board is None:

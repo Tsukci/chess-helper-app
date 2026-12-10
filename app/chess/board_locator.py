@@ -975,13 +975,20 @@ class BoardLocator:
         w = info['region']
         if w['width'] <= 0 or w['height'] <= 0:
             return
+        fx = (board_region['left'] - w['left']) / w['width']
+        fy = (board_region['top'] - w['top']) / w['height']
+        fw = board_region['width'] / w['width']
+        fh = board_region['height'] / w['height']
+        # reject stale absolute regions reused after the window moved:
+        # valid fractions must place the board inside the current window
+        if not (-0.02 <= fx <= 0.5 and -0.02 <= fy <= 0.6):
+            return
+        if not (0.3 <= fw <= 1.05 and 0.3 <= fh <= 1.05):
+            return
+        if fx + fw > 1.05 or fy + fh > 1.05:
+            return
         self.base_window_bounds = dict(w)
-        self.board_fractions = {
-            'fx': (board_region['left'] - w['left']) / w['width'],
-            'fy': (board_region['top'] - w['top']) / w['height'],
-            'fw': board_region['width'] / w['width'],
-            'fh': board_region['height'] / w['height'],
-        }
+        self.board_fractions = {'fx': fx, 'fy': fy, 'fw': fw, 'fh': fh}
 
     def resolve_current_board_region(self):
         """按实时游戏窗口边界换算当前棋盘区域；窗口移动/缩放后自动跟随。
@@ -996,20 +1003,29 @@ class BoardLocator:
 
         if self.board_fractions and self.base_window_bounds:
             f = self.board_fractions
-            return {
+            reg = {
                 'left': int(round(w['left'] + f['fx'] * w['width'])),
                 'top': int(round(w['top'] + f['fy'] * w['height'])),
                 'width': int(round(f['fw'] * w['width'])),
                 'height': int(round(f['fh'] * w['height'])),
             }
+            # self-heal: poisoned fractions (stale fallback) map outside the
+            # live window; drop them and use the empirical window ratios
+            if (reg['left'] >= w['left'] - 0.05 * w['width']
+                    and reg['top'] >= w['top'] - 0.05 * w['height']
+                    and reg['left'] + reg['width'] <= w['left'] + 1.05 * w['width']
+                    and reg['top'] + reg['height'] <= w['top'] + 1.05 * w['height']):
+                return reg
+            self.board_fractions = None
+            self.base_window_bounds = None
 
         if self.context.platform == 'JJ':
-            # 经验比例：棋盘约占窗口宽 91.5%、高 57%，左留 4.1%、上留 21.7%
+            # 经验比例：按成功定位实测，棋盘约占窗口宽 90.7%、高 55.3%，左留 5.0%、上留 24.4%
             return {
-                'left': int(round(w['left'] + 0.041 * w['width'])),
-                'top': int(round(w['top'] + 0.217 * w['height'])),
-                'width': int(round(0.915 * w['width'])),
-                'height': int(round(0.570 * w['height'])),
+                'left': int(round(w['left'] + 0.050 * w['width'])),
+                'top': int(round(w['top'] + 0.244 * w['height'])),
+                'width': int(round(0.907 * w['width'])),
+                'height': int(round(0.553 * w['height'])),
             }
 
         return dict(w)
@@ -1106,15 +1122,15 @@ class BoardLocator:
         baseline_bounds = first_info['region'] if first_info else None
         last_seen_bounds = baseline_bounds
         # 以定位时的棋盘区域为位移参考基准，避免累计漂移
+        # 用实时换算区域而非配置绝对坐标，窗口已移动时配置可能过期
         baseline_board_region = None
-        platform_conf = self.context.get_platform(self.context.platform)
-        if platform_conf and platform_conf.regions.get('board'):
-            br = platform_conf.regions.get('board')
+        resolved = self.resolve_current_board_region()
+        if resolved:
             baseline_board_region = {
-                'left': int(br['left']),
-                'top': int(br['top']),
-                'width': int(br['width']),
-                'height': int(br['height'])
+                'left': int(resolved['left']),
+                'top': int(resolved['top']),
+                'width': int(resolved['width']),
+                'height': int(resolved['height'])
             }
 
         # 阈值与去抖动设置
