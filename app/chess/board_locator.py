@@ -1032,6 +1032,12 @@ class BoardLocator:
             return None
         w = win['region']
 
+        # 皮肤/窗口尺寸变化会使历史比例失效：优先用实时格线检测自标定。
+        if self.context.platform == 'JJ':
+            detected = self._detect_jj_grid(w)
+            if detected:
+                return detected
+
         if self.board_fractions and self.base_window_bounds:
             f = self.board_fractions
             reg = {
@@ -1051,7 +1057,7 @@ class BoardLocator:
             self.base_window_bounds = None
 
         if self.context.platform == 'JJ':
-            # 经验比例：按成功定位实测，棋盘约占窗口宽 92.7%、高 55.3%，左留 3.0%、上留 24.4%。
+            # 经验比例（格线检测失败时的兜底）：棋盘约占窗口宽 92.7%、高 55.3%，左留 3.0%、上留 24.4%。
             # 左边距必须小于最左列棋子半径占比，否则第 0 列圆盘被区域边界裁掉半个，
             # 填充也补不回真实像素，导致最左兵/卒/车长期漏识别。
             return {
@@ -1060,6 +1066,103 @@ class BoardLocator:
                 'width': int(round(0.927 * w['width'])),
                 'height': int(round(0.553 * w['height'])),
             }
+
+    def _detect_jj_grid(self, w):
+        """Auto-calibrate the 9x10 grid from the live window image.
+
+        Skins place the board at different offsets/scales inside the window, so
+        fixed empirical fractions miss edge columns/rows after a skin change.
+        Grid lines are dark strokes on a lighter board: their column/row
+        projections form two evenly spaced peak trains; recover spacing+phase
+        by exhaustive score search, then derive region and canvas coordinates.
+        """
+        now = time.time()
+        cache = getattr(self, '_grid_cache', None)
+        if cache and now - cache['t'] < 3.0 and cache['w'] == (w['left'], w['top'], w['width'], w['height']):
+            return cache['reg']
+        try:
+            with mss.mss() as sct:
+                shot = sct.grab({'left': w['left'], 'top': w['top'], 'width': w['width'], 'height': w['height']})
+            img = np.asarray(shot)[:, :, :3]
+        except Exception:
+            return None
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        bg = cv2.blur(gray, (51, 51))
+        dark = (gray < bg - 10).astype(np.int32)
+        colprof = dark.sum(axis=0)
+        rowprof = dark.sum(axis=1)
+        H, W = gray.shape
+
+        def fit(prof, n, lo, hi):
+            best = None
+            for s in range(int(lo), int(hi)):
+                span = (n - 1) * s
+                if span >= len(prof):
+                    continue
+                L = len(prof) - span
+                acc = np.zeros(L, dtype=np.int64)
+                for k in range(n):
+                    acc += prof[k * s:k * s + L]
+                p = int(np.argmax(acc))
+                score = int(acc[p])
+                if best is None or score > best[0]:
+                    best = (score, s, p)
+            if not best:
+                return None
+            score, s, p = best
+            centers = [p + k * s for k in range(n)]
+            peak = max(prof) if len(prof) else 0
+            good = sum(1 for c in centers if prof[c] > 0.30 * peak)
+            if good < n - 2 or score < 0.25 * peak * n:
+                return None
+            return centers, s
+
+        fx = fit(colprof, 9, W * 0.07, W * 0.16)
+        # 行方向：部分皮肤内部横线很浅，投影峰不可靠；但棋盘上下外框是强峰。
+        # 取标题栏以下的首/末强峰组作为第 0/9 行，再九等分得到全部行中心。
+        ys = sy = None
+        start = int(0.12 * H)
+        tail = rowprof[start:]
+        peak = int(tail.max()) if len(tail) else 0
+        if peak > 0:
+            thr = 0.45 * peak
+            groups = []
+            i = 0
+            while i < len(tail):
+                if tail[i] > thr:
+                    j = i
+                    while j + 1 < len(tail) and tail[j + 1] > thr:
+                        j += 1
+                    groups.append((i + j) / 2.0 + start)
+                    i = j + 1
+                else:
+                    i += 1
+            if len(groups) >= 2:
+                top, bottom = groups[0], groups[-1]
+                span = bottom - top
+                if 0.42 * H <= span <= 0.80 * H:
+                    sy = span / 9.0
+                    ys = [int(round(top + k * sy)) for k in range(10)]
+        if not fx or ys is None:
+            return None
+        xs, sx = fx
+        left = int(round(xs[0] - 0.55 * sx)) + w['left']
+        top = int(round(ys[0] - 0.55 * sy)) + w['top']
+        width = int(round((xs[-1] - xs[0]) + 1.10 * sx))
+        height = int(round((ys[-1] - ys[0]) + 1.10 * sy))
+        reg = {'left': left, 'top': top, 'width': width, 'height': height}
+        plat = self.context.get_platform(self.context.platform)
+        plat.board_coords = {
+            'x': [int(round((c - (left - w['left'])) / width * 800)) for c in xs],
+            'y': [int(round((c - (top - w['top'])) / height * 900)) for c in ys],
+        }
+        self.board_fractions = {
+            'fx': (left - w['left']) / w['width'], 'fy': (top - w['top']) / w['height'],
+            'fw': width / w['width'], 'fh': height / w['height'],
+        }
+        self.base_window_bounds = dict(w)
+        self._grid_cache = {'t': now, 'w': (w['left'], w['top'], w['width'], w['height']), 'reg': reg}
+        return reg
 
         return dict(w)
 
