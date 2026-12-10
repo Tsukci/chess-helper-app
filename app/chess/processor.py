@@ -135,6 +135,7 @@ class ChessProcess:
                      # 否则 JJ 中局不显示 '.' 标记时会无限丢帧
                      kings_ok = (sum(r.count('k') for r in board_array) == 1
                                  and sum(r.count('K') for r in board_array) == 1)
+                     logger.debug(f"MARKER_MISSING check: k={sum(r.count('k') for r in board_array)} K={sum(r.count('K') for r in board_array)} kings_ok={kings_ok}")
                      if is_start_red or is_start_black or kings_ok:
                          logger.debug("忽视无标记警告(开局或局面完整)")
                          continue  
@@ -149,6 +150,10 @@ class ChessProcess:
 
             if fatal_errors:
                  logger.warning(f"识别结果不可用，丢弃当前帧: {fatal_errors}")
+                 # 丢帧时清空增量缓存，避免坏帧的缓存锁死后续所有相同画面
+                 self.recognizer.last_grid_hashes = None
+                 self.recognizer.last_board_array = None
+                 self.recognizer.last_marker_coords = []
                  # 只要有任何不可忽略的错误，就丢弃帧
                  self.context.discard_before_timestamp = time.time()  # 过滤旧帧
                  message_bus.publish(Message(MessageType.RETRY_CAPTURE, f"画面异常: {len(fatal_errors)}处错误"))
