@@ -721,6 +721,10 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
                        process_result.board_status is not None and \
                        process_result.board_status.is_active:
                         last_valid_activity_time = time.time()
+                    # 结算画面说明对局仍在（局间等待/匹配），不应触发自动停止，
+                    # 否则下一局开始后助手已停摆，需要用户手动点开始。
+                    if process_result.is_settlement_screen:
+                        last_valid_activity_time = time.time()
                 
                 result_queue.task_done()
                 last_result_time = time.time()  # 更新最后获取结果的时间
