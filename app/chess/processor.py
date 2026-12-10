@@ -494,6 +494,15 @@ class ChessProcess:
 
     def _get_engine_move(self, fen_str, moves, state, callback, is_newgame_override=False) -> BoardAnalysisState:
         # 获取引擎着法 (异步多线程版)
+
+        # 红黑翻面后旧历史坐标系作废：清空历史并按新局面送引擎
+        if getattr(self.checker, 'side_flipped', False):
+            self.checker.side_flipped = False
+            logger.info("Side flipped: clearing move history and re-anchoring engine")
+            self.history.clear()
+            self.context.base_fen = None
+            moves = ""
+            is_newgame_override = True
         
         # 2. 保存当前状态供"变招"使用
         self.checker.last_fen_str = fen_str

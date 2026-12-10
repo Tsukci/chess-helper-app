@@ -244,6 +244,16 @@ class ChessEngine:
             if not param or not value:
                 param = 'depth'
                 value = '20'
+            if param == 'depth':
+                # Pikafish ignores movetime when depth is present, so an unbounded
+                # deep search can exceed the 35s read timeout on complex positions
+                # and surface as "engine returned no valid move". Convert the depth
+                # intent into a bounded time budget (3-10s) instead.
+                try:
+                    budget = max(3000, min(10000, int(value) * 400))
+                except (TypeError, ValueError):
+                    budget = 5000
+                param, value = 'movetime', str(budget)
 
             if display_callback:
                 display_callback(Message(MessageType.STATUS, MessageContent.ENGINE_THINKING))
@@ -260,6 +270,13 @@ class ChessEngine:
                 if self._ensure_alive():
                     self._position(fen_string, use_startpos=use_startpos, moves=moves)
                     lines, best_move, pvs = self._go(param, value)
+
+            # 历史着法与 FEN 坐标系不一致时 Pikafish 会静默挂死（无任何输出）；
+            # 退化为裸局面重试一次，保证仍能给出推荐着法。
+            if not lines and moves:
+                logger.warning("Engine silent with move list; retrying without moves")
+                self._position(fen_string, use_startpos=use_startpos, moves=None)
+                lines, best_move, pvs = self._go(param, value)
 
             # 恢复 MultiPV 为 1 (以免影响后续正常思考)
             if multipv > 1:

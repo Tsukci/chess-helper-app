@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 import os
+import time
 from app.tools.utils import app_cache_path
 from app.tools.log_config import get_logger
 from app.chess.context import context as global_context
@@ -157,6 +158,12 @@ class ChessRecognizer:
         probs_map = {}
         cell_boxes = {}  # (i,j) -> (x1,y1,x2,y2,cut_radius) 供字色先验取像素
         
+        # 增量缓存会把一次误判（漏子/错色）永久锁死：哈希不变就永远复用旧类别。
+        # 每隔 4 秒强制全量重识别一次，让被锁死的错误有机会自愈。
+        force_full = (time.time() - getattr(self, '_last_full_time', 0.0)) > 4.0
+        if force_full:
+            self._last_full_time = time.time()
+
         # 统计增量识别效果
         cached_count = 0
         predicted_count = 0
@@ -194,7 +201,7 @@ class ChessRecognizer:
                 
                 # 检查缓存命中
                 is_hit = False
-                if last_grid_hashes and last_board_array and curr_hash:
+                if not force_full and last_grid_hashes and last_board_array and curr_hash:
                     last_h = last_grid_hashes[i][j]
                     if last_h == curr_hash:
                         pieceArray[i][j] = last_board_array[i][j]
@@ -289,7 +296,7 @@ class ChessRecognizer:
             ))
         
         # 检查是否巨大变化 (可能是结算画面)。首帧没有上一帧基线，全量识别不算巨大变化。
-        if predicted_count > 45 and self.last_grid_hashes is not None:
+        if predicted_count > 45 and self.last_grid_hashes is not None and not force_full:
             details.append(RecognitionDetail(
                 type=RecognitionErrorType.MASSIVE_CHANGE,
                 position=(-1, -1),

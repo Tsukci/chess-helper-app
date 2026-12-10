@@ -598,6 +598,8 @@ class PositionChecker:
                 logger.info(f"Side auto-correct from board: is_red={orient} (bottom side is us)")
                 self._last_orient_log = orient
             self.is_red = orient
+            # 历史着法记录在旧坐标系下，翻面后必须作废，否则引擎收到非法 moves 会挂死
+            self.side_flipped = True
 
         # 首次初始化
         if self.last_board is None:
