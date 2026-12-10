@@ -106,6 +106,11 @@ class BoardLocator:
         self.board_width = 388      # 棋盘宽度
         self.board_height = 416     # 棋盘高度
         self.square_size = 84       # 头像尺寸
+
+        # 动态跟随：记录上次成功定位时的游戏窗口边界，以及棋盘区域相对该窗口的比例
+        # 窗口被拖动/缩放后，按实时窗口边界重新换算，而不是复用写死的绝对坐标
+        self.base_window_bounds = None
+        self.board_fractions = None
     
     def stop(self):
         """停止检测"""
@@ -958,8 +963,56 @@ class BoardLocator:
                 "avatar_upper": avatar_regions.get("upper"),
                 "avatar_lower": avatar_regions.get("lower")
             }
+            self._record_window_relative_bounds(board_region)
             self.context.save_config()
             return board_region
+
+    def _record_window_relative_bounds(self, board_region):
+        """记录棋盘区域相对当前游戏窗口的比例，供后续窗口移动/缩放时动态换算"""
+        info = self.find_game_window(self.context.platform)
+        if not info or not board_region:
+            return
+        w = info['region']
+        if w['width'] <= 0 or w['height'] <= 0:
+            return
+        self.base_window_bounds = dict(w)
+        self.board_fractions = {
+            'fx': (board_region['left'] - w['left']) / w['width'],
+            'fy': (board_region['top'] - w['top']) / w['height'],
+            'fw': board_region['width'] / w['width'],
+            'fh': board_region['height'] / w['height'],
+        }
+
+    def resolve_current_board_region(self):
+        """按实时游戏窗口边界换算当前棋盘区域；窗口移动/缩放后自动跟随。
+
+        - 有上次定位的相对比例：按比例映射到当前窗口；
+        - 无基准（首次/手动前）：回退到 JJ 窗口内的经验比例区域。
+        """
+        win = self.find_game_window(self.context.platform)
+        if not win:
+            return None
+        w = win['region']
+
+        if self.board_fractions and self.base_window_bounds:
+            f = self.board_fractions
+            return {
+                'left': int(round(w['left'] + f['fx'] * w['width'])),
+                'top': int(round(w['top'] + f['fy'] * w['height'])),
+                'width': int(round(f['fw'] * w['width'])),
+                'height': int(round(f['fh'] * w['height'])),
+            }
+
+        if self.context.platform == 'JJ':
+            # 经验比例：棋盘约占窗口宽 91.5%、高 57%，左留 4.1%、上留 21.7%
+            return {
+                'left': int(round(w['left'] + 0.041 * w['width'])),
+                'top': int(round(w['top'] + 0.217 * w['height'])),
+                'width': int(round(0.915 * w['width'])),
+                'height': int(round(0.570 * w['height'])),
+            }
+
+        return dict(w)
 
     def handle_locating_board_tasks(self, message_type=None, data=None, moved_coords=None, fallback_coords=None):
         """

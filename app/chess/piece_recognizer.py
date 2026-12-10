@@ -90,7 +90,8 @@ class ChessPieceRecognizer:
             return {
                 'class_name': predicted_class,
                 'confidence': float(confidence),
-                'class_index': int(predicted_idx)
+                'class_index': int(predicted_idx),
+                'probs': probabilities.tolist()
             }
         except Exception as e:
             print(f"内存图像识别时出错: {str(e)}")
@@ -142,7 +143,8 @@ class ChessPieceRecognizer:
                 results[base_idx] = {
                     'class_name': predicted_class,
                     'confidence': float(confidence),
-                    'class_index': int(predicted_idx)
+                    'class_index': int(predicted_idx),
+                    'probs': probabilities.tolist()
                 }
                 
         except Exception as e:

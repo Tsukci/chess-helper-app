@@ -119,7 +119,19 @@ class ChessRecognizer:
 
         # 预处理
         resized_img, gray = self.preprocess_image(img)
-        
+
+        # 固定坐标是按 800x900 画布标定的；这里按实际画布宽高换算。
+        # 纵向把首末点对齐上下对称边距，避免底排棋子中心被固定坐标抬高、裁掉下半圆。
+        h_res = resized_img.shape[0]
+        w_res = resized_img.shape[1]
+        y0, yN = y_array[0], y_array[-1]
+        y_margin = y0 / 900.0
+        def _y_center(i):
+            frac = (y_array[i] - y0) / (yN - y0) if yN > y0 else 0.0
+            return int(round(y_margin * h_res + frac * (1 - 2 * y_margin) * h_res))
+        def _x_center(j):
+            return int(round(x_array[j] / 800.0 * w_res))
+
         # 初始化结果数组
         pieceArray = [["-"] * len(x_array) for _ in range(len(y_array))]
         current_grid_hashes = [([None] * len(x_array)) for _ in range(len(y_array))]
@@ -141,6 +153,8 @@ class ChessRecognizer:
         # 准备批量识别
         crops = []
         positions = []  # 与 crops 对应，存 (i, j)
+        conf_map = {}
+        probs_map = {}
         
         # 统计增量识别效果
         cached_count = 0
@@ -148,8 +162,8 @@ class ChessRecognizer:
         
         for i in range(len(y_array)):
             for j in range(len(x_array)):
-                center_x = x_array[j]
-                center_y = y_array[i]
+                center_x = _x_center(j)
+                center_y = _y_center(i)
                 # 计算当前位置的切割半径
                 if j == 0:
                     x_radius = (x_array[j+1] - x_array[j]) // 2
@@ -187,6 +201,7 @@ class ChessRecognizer:
                             marker_coords.append((i, j))
                         is_hit = True
                         cached_count += 1
+                        conf_map[(i, j)] = 1.0
                 
                 # 未命中缓存，加入待识别队列
                 if not is_hit:
@@ -210,6 +225,8 @@ class ChessRecognizer:
                     
                 piece_type = res['class_name']
                 confidence = res['confidence']
+                conf_map[(i, j)] = confidence
+                probs_map[(i, j)] = res.get('probs')
                 
                 if piece_type and confidence > 0.6:
                     if piece_type == 'covered':
@@ -249,6 +266,10 @@ class ChessRecognizer:
             # print("Debug - 全局缓存命中，跳过CNN识别")
             pass
 
+        # 将帅唯一性与九宫约束：选中光环等 UI 特效可能把普通子误判成将帅，
+        # 被拒绝的格子回退到概率最高的非将帅类别，避免整盘被判非法/结算。
+        pieceArray = self._sanitize_kings(pieceArray, conf_map, probs_map, details)
+
         # 检查是否无标记 (新增 MARKER_MISSING 检测)
         if not marker_coords:
             details.append(RecognitionDetail(
@@ -258,8 +279,8 @@ class ChessRecognizer:
                 confidence=1.0
             ))
         
-        # 检查是否巨大变化 (可能是结算画面)
-        if predicted_count > 45:
+        # 检查是否巨大变化 (可能是结算画面)。首帧没有上一帧基线，全量识别不算巨大变化。
+        if predicted_count > 45 and self.last_grid_hashes is not None:
             details.append(RecognitionDetail(
                 type=RecognitionErrorType.MASSIVE_CHANGE,
                 position=(-1, -1),
@@ -277,6 +298,57 @@ class ChessRecognizer:
         self.last_marker_coords = marker_coords  # 缓存标记位置
         
         return pieceArray, marker_coords, current_grid_hashes, details
+
+    KING_CLASSES = ('k', 'K')
+    PALACE_ROWS = (0, 1, 2, 7, 8, 9)
+    PALACE_COLS = (3, 4, 5)
+
+    def _sanitize_kings(self, pieceArray, conf_map, probs_map, details):
+        """Enforce one king per side inside a palace; reclassify rejected cells
+        to their best non-king class so highlight rings cannot fake a king."""
+        rows = len(pieceArray)
+        cols = len(pieceArray[0]) if rows else 0
+        class_map = self.context.piece_recognizer.class_map
+        for king in self.KING_CLASSES:
+            cells = [(i, j) for i in range(rows) for j in range(cols)
+                     if pieceArray[i][j] == king]
+            if not cells:
+                continue
+            valid = [p for p in cells
+                     if p[1] in self.PALACE_COLS and p[0] in self.PALACE_ROWS]
+            if valid:
+                valid.sort(key=lambda p: -conf_map.get(p, 1.0))
+                keep = valid[0]
+                rejected = [p for p in cells if p != keep]
+            else:
+                rejected = cells
+            for (i, j) in rejected:
+                probs = probs_map.get((i, j))
+                new_class, new_conf = '-', 0.0
+                if probs:
+                    best_idx, best_p = -1, -1.0
+                    for idx, p in enumerate(probs):
+                        cls = class_map[str(idx)]
+                        if cls in self.KING_CLASSES or cls in ('.', 'covered'):
+                            continue
+                        # highlight rings do not change piece color: keep the
+                        # rejected king's side (or empty) as fallback candidates
+                        if cls != '-' and cls.islower() != king.islower():
+                            continue
+                        if p > best_p:
+                            best_idx, best_p = idx, p
+                    if best_idx >= 0:
+                        new_class = class_map[str(best_idx)]
+                        new_conf = float(best_p)
+                pieceArray[i][j] = new_class
+                details.append(RecognitionDetail(
+                    type=RecognitionErrorType.LOW_CONFIDENCE,
+                    position=(i, j),
+                    message=f"king fallback {king}->{new_class} at ({i},{j})",
+                    confidence=new_conf,
+                    piece_type=new_class
+                ))
+        return pieceArray
 
     # 计算棋子坐标
     def get_piece_position(self, point, x_array, y_array):

@@ -122,10 +122,11 @@ class PositionChecker:
         if not is_massive_change and not self.in_settlement_screen:
             return False
         
-        # 需要检测时才统计将帅数量
+        # 需要检测时才统计将帅数量。结算画面上没有棋子，表现为将帅都为 0；
+        # 识别偶发重复（count>1）属于误判，按非法局面处理，不应进入结算状态。
         king_count = sum(1 for row in board_array for piece in row if piece == 'k')
         general_count = sum(1 for row in board_array for piece in row if piece == 'K')
-        kings_missing = (king_count != 1 or general_count != 1)
+        kings_missing = (king_count == 0 or general_count == 0)
         
         if kings_missing:
             # 将帅丢失

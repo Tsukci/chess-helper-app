@@ -182,15 +182,10 @@ class ChessCaptureManager:
 
     def _continuous_capture_worker(self, interval=0.18):
         """连续截图线程：每0.18秒截取一次棋盘，使用稳定帧检测，仅将稳定帧入队"""
-        def get_current_board_region():
-            """动态获取当前棋盘区域坐标"""
-            platform = self.context.get_platform(self.context.platform)
-            return platform.regions.get("board") if platform else None
-        
         while not self.stop_event.is_set():
             try:
-                # 动态获取当前棋盘区域
-                board_region = get_current_board_region()
+                # 按实时游戏窗口边界换算棋盘区域，窗口移动/缩放后自动跟随
+                board_region = self.board_locator.resolve_current_board_region()
                 if board_region is None:
                     print("警告：连续截图模式下棋盘区域未配置，跳过本次截图")
                     time.sleep(interval)
@@ -250,12 +245,11 @@ class ChessCaptureManager:
 
     def _execute_retry_capture(self, reason):
         """执行重试截图"""
-        # 获取当前棋盘区域
-        platform = self.context.get_platform(self.context.platform)
-        board_region = platform.regions.get("board") if platform else None
-        
+        # 按实时窗口换算当前棋盘区域
+        board_region = self.board_locator.resolve_current_board_region()
+
         if board_region is None:
-            print("警告：棋盘区域未配置，无法重试截图")
+            print("警告：未检测到游戏窗口，无法重试截图")
             return False
         
         # 不再依赖头像状态，直接截图，由Processor根据标记判断轮次
