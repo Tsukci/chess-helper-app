@@ -1080,6 +1080,8 @@ class BoardLocator:
         cache = getattr(self, '_grid_cache', None)
         if cache and now - cache['t'] < 3.0 and cache['w'] == (w['left'], w['top'], w['width'], w['height']):
             return cache['reg']
+        cached_long = cache if (cache and cache['w'] == (w['left'], w['top'], w['width'], w['height'])
+                                and now - cache['t'] < 30.0) else None
         try:
             with mss.mss() as sct:
                 shot = sct.grab({'left': w['left'], 'top': w['top'], 'width': w['width'], 'height': w['height']})
@@ -1160,9 +1162,27 @@ class BoardLocator:
             else:
                 i += 1
         cx = interior(groups_of(colprof, 0.30 * int(colprof.max())), 9)
-        ry = None
-        # 行中心用竖线的起止端点定标：竖线恰好从第 0 行贯穿到第 9 行（楚河处断开），
-        # 比横线峰更稳（横线在外框/浅皮肤下易多峰少峰）。取多条竖线端点的中位数。
+        # 圆盘行中心（奶油色像素行投影峰）是天然真值锚点：任何皮肤/任何局面只要有子
+        # 就能用来仲裁多种行定标候选，避免外框延长线/浅横线把行坐标带偏。
+        bch, gch, rch = img[:, :, 0].astype(np.int16), img[:, :, 1].astype(np.int16), img[:, :, 2].astype(np.int16)
+        cream = (rch > 200) & (gch > 185) & (bch > 140) & (rch - bch > 40) & (gch - bch > 25)
+        rp = cream.sum(axis=1)
+        disc_rows = []
+        i = 0
+        while i < H:
+            if rp[i] > 80:
+                j = i
+                while j + 1 < H and (rp[j + 1] > 80 or (j + 25 < H and rp[j + 1:j + 25].max() > 80)):
+                    j += 1
+                seg = rp[i:j + 1]
+                disc_rows.append(float(np.average(np.arange(i, j + 1), weights=seg)))
+                i = j + 1
+            else:
+                i += 1
+        cands = []
+        gi = interior(groups_of(rowclean, 0.30 * int(rowclean.max())), 10)
+        if gi:
+            cands.append(gi)
         tops, bottoms = [], []
         colcenters = cx[0] if cx else groups_of(colprof, 0.30 * int(colprof.max()))
         for cc in colcenters[2:7]:
@@ -1183,8 +1203,34 @@ class BoardLocator:
             bottom = int(np.median(bottoms))
             span = bottom - top
             if 0.40 * H <= span <= 0.80 * H:
-                sy = span / 9.0
-                ry = ([top + k * sy for k in range(10)], sy)
+                sy_e = span / 9.0
+                cands.append(([top + k * sy_e for k in range(10)], sy_e))
+        gf = fit(rowclean, 10, H * 0.035, H * 0.085)
+        if gf:
+            cands.append(gf)
+        ry = None
+        new_score = 0
+        if cands:
+            def align_score(cand):
+                cs, s = cand
+                return sum(1 for d in disc_rows if min(abs(d - c) for c in cs) < 0.30 * s)
+            if len(disc_rows) >= 3:
+                ry = max(cands, key=align_score)
+                new_score = align_score(ry)
+                if new_score < 2:
+                    ry = cands[0]
+                    new_score = align_score(ry)
+            else:
+                ry = cands[0]
+        # 滞回：30s 内若旧标定的圆盘对齐度不低于新候选，沿用旧标定，
+        # 避免逐帧仲裁抖动导致格点跳变、局面反复被判非法而卡死。
+        if cached_long and disc_rows and cached_long.get('disc'):
+            match = sum(1 for d in disc_rows
+                        if min(abs(d - c) for c in cached_long['disc']) < 12)
+            if match < max(1, len(disc_rows) // 2):
+                cached_long = None
+        if cached_long and cached_long.get('score', 0) >= 2 and new_score < cached_long['score']:
+            return cached_long['reg']
         if ry and cx:
             ys, sy = ry
             xs, sx = cx
@@ -1212,7 +1258,8 @@ class BoardLocator:
             'fw': width / w['width'], 'fh': height / w['height'],
         }
         self.base_window_bounds = dict(w)
-        self._grid_cache = {'t': now, 'w': (w['left'], w['top'], w['width'], w['height']), 'reg': reg}
+        self._grid_cache = {'t': now, 'w': (w['left'], w['top'], w['width'], w['height']),
+                            'reg': reg, 'score': new_score, 'disc': disc_rows}
         return reg
 
         return dict(w)
