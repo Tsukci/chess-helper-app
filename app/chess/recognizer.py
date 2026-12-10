@@ -197,8 +197,12 @@ class ChessRecognizer:
                 else:
                     y_radius = min((y_array[i] - y_array[i-1]) // 2, (y_array[i+1] - y_array[i]) // 2)
                 cut_radius = int((x_radius + y_radius) // 2 * 0.95)
-                if i in (0, len(y_array) - 1) or j in (0, len(x_array) - 1):
-                    cut_radius = int(cut_radius * 1.25)
+                # 不再放大边缘裁剪：区域已含完整圆盘，放大反而让棋子占画面比例
+                # 低于训练分布（~75%），模型会把整圆读成空格标记 '.'。
+                # 格点标定与真实棋子中心常差几个像素，偏心的裁剪会让模型把整圆
+                # 读成空格/标记。用格内奶油色圆盘质心把裁剪中心重新对准棋子。
+                center_x, center_y = self._disc_center(
+                    resized_img, center_x, center_y, int((x_radius + y_radius) // 2))
                 adjusted_center_x = max(cut_radius, min(resized_img.shape[1] - 1 - cut_radius, center_x))
                 adjusted_center_y = max(cut_radius, min(resized_img.shape[0] - 1 - cut_radius, center_y))
                 x1 = adjusted_center_x - cut_radius
@@ -283,10 +287,82 @@ class ChessRecognizer:
                     # 仍然填入预测结果,避免棋盘破洞
                     if piece_type and piece_type not in ['covered', '.']:
                         pieceArray[i][j] = piece_type
+                    elif piece_type == '.' and probs_map.get((i, j)):
+                        # 低置信度判成空格标记、但格内确有圆盘：取概率最高的非空类别，
+                        # 避免边缘/偏心裁剪把真实棋子丢成空格。
+                        box = cell_boxes.get((i, j))
+                        if box:
+                            x1, y1, x2, y2, _ = box
+                            win = resized_img[y1:y2, x1:x2].astype(np.int16)
+                            b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
+                            cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
+                            if float(cream.mean()) > 0.15:
+                                probs = probs_map[(i, j)]
+                                class_map = self.context.piece_recognizer.class_map
+                                for k in sorted(range(len(probs)), key=lambda t: -probs[t]):
+                                    cand = class_map[str(k)]
+                                    if cand and cand not in ('-', '.', 'covered'):
+                                        pieceArray[i][j] = cand
+                                        break
         else:
             # 全部命中缓存
             # print("Debug - 全局缓存命中，跳过CNN识别")
             pass
+
+        # 集成复投：中心裁剪判成空格/标记或低置信的格，用四个 ±6px 偏移裁剪再投一次。
+        # 边角格裁剪常带入外框弧线导致整圆被读空，偏移裁剪能避开干扰，多数决补回棋子。
+        weak = []
+        for i in range(len(pieceArray)):
+            for j in range(len(pieceArray[0])):
+                if (i, j) not in cell_boxes:
+                    continue
+                if not (pieceArray[i][j] in ('-', '.') or conf_map.get((i, j), 1.0) < 0.65):
+                    continue
+                x1, y1, x2, y2, _ = cell_boxes[(i, j)]
+                win = resized_img[y1:y2, x1:x2].astype(np.int16)
+                b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
+                cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
+                if float(cream.mean()) > 0.15:
+                    weak.append((i, j))
+        if weak:
+            extra_crops, extra_pos = [], []
+            for (i, j) in weak:
+                x1, y1, x2, y2, _ = cell_boxes[(i, j)]
+                cx, cy, r = (x1 + x2) // 2, (y1 + y2) // 2, (x2 - x1) // 2
+                for dx, dy in ((-6, 0), (6, 0), (0, -6), (0, 6)):
+                    X1, Y1 = max(0, cx + dx - r), max(0, cy + dy - r)
+                    X2, Y2 = min(resized_img.shape[1], cx + dx + r), min(resized_img.shape[0], cy + dy + r)
+                    if X2 - X1 >= 2 * r - 2 and Y2 - Y1 >= 2 * r - 2:
+                        extra_crops.append(resized_img[Y1:Y2, X1:X2])
+                        extra_pos.append((i, j))
+            if extra_crops:
+                tally, best_res = {}, {}
+                for pos, res in zip(extra_pos, self.context.piece_recognizer.recognize_batch(extra_crops)):
+                    if not res:
+                        continue
+                    cls = res.get('class_name')
+                    if not cls or cls in ('-', '.', 'covered'):
+                        continue
+                    tally.setdefault(pos, {})
+                    tally[pos][cls] = tally[pos].get(cls, 0) + 1
+                    if cls not in best_res.get(pos, {}) or res.get('confidence', 0) > best_res[pos][cls].get('confidence', 0):
+                        best_res.setdefault(pos, {})[cls] = res
+                for pos, votes in tally.items():
+                    winner = max(votes, key=votes.get)
+                    if votes[winner] >= 2:
+                        i, j = pos
+                        pieceArray[i][j] = winner
+                        conf_map[pos] = max(0.7, conf_map.get(pos, 0.0))
+                        br = best_res.get(pos, {}).get(winner)
+                        if br and br.get('probs'):
+                            probs_map[pos] = br['probs']
+                        details.append(RecognitionDetail(
+                            type=RecognitionErrorType.LOW_CONFIDENCE,
+                            position=pos,
+                            message=f"偏移集成复投: -> {winner} ({votes[winner]}/4) at ({i},{j})",
+                            confidence=conf_map[pos],
+                            piece_type=winner
+                        ))
 
         # 将帅唯一性与九宫约束：选中光环等 UI 特效可能把普通子误判成将帅，
         # 被拒绝的格子回退到概率最高的非将帅类别，避免整盘被判非法/结算。
@@ -337,6 +413,27 @@ class ChessRecognizer:
         self.last_grid_hashes = None
         self.last_board_array = None
         self.last_marker_coords = None
+
+    @staticmethod
+    def _disc_center(img, cx, cy, half, max_shift=12):
+        """Recenter a cell crop on the cream disc centroid (clamped small shift)."""
+        h, w = img.shape[:2]
+        y1, y2 = max(0, cy - half), min(h, cy + half)
+        x1, x2 = max(0, cx - half), min(w, cx + half)
+        if y2 - y1 < 10 or x2 - x1 < 10:
+            return cx, cy
+        win = img[y1:y2, x1:x2].astype(np.int16)
+        b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
+        cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
+        frac = float(cream.mean())
+        if not (0.08 < frac < 0.75):
+            return cx, cy
+        ys, xs = np.nonzero(cream)
+        dx = float(xs.mean()) + x1 - cx
+        dy = float(ys.mean()) + y1 - cy
+        dx = max(-max_shift, min(max_shift, dx))
+        dy = max(-max_shift, min(max_shift, dy))
+        return int(round(cx + dx)), int(round(cy + dy))
 
     @staticmethod
     def _snap_edge_center(img, cx, cy, span=24, step=8, half=30):

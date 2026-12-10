@@ -1117,35 +1117,86 @@ class BoardLocator:
                 return None
             return centers, s
 
-        fx = fit(colprof, 9, W * 0.07, W * 0.16)
-        # 行方向：部分皮肤内部横线很浅，投影峰不可靠；但棋盘上下外框是强峰。
-        # 取标题栏以下的首/末强峰组作为第 0/9 行，再九等分得到全部行中心。
-        ys = sy = None
-        start = int(0.12 * H)
-        tail = rowprof[start:]
-        peak = int(tail.max()) if len(tail) else 0
-        if peak > 0:
-            thr = 0.45 * peak
-            groups = []
+        def groups_of(prof, thr):
+            out = []
             i = 0
-            while i < len(tail):
-                if tail[i] > thr:
+            n = len(prof)
+            while i < n:
+                if prof[i] > thr:
                     j = i
-                    while j + 1 < len(tail) and tail[j + 1] > thr:
+                    while j + 1 < n and prof[j + 1] > thr:
                         j += 1
-                    groups.append((i + j) / 2.0 + start)
+                    out.append((i + j) / 2.0)
                     i = j + 1
                 else:
                     i += 1
-            if len(groups) >= 2:
-                top, bottom = groups[0], groups[-1]
-                span = bottom - top
-                if 0.42 * H <= span <= 0.80 * H:
-                    sy = span / 9.0
-                    ys = [int(round(top + k * sy)) for k in range(10)]
-        if not fx or ys is None:
-            return None
-        xs, sx = fx
+            return out
+
+        def interior(centers, n):
+            # 外框线比网格多 1~2 条且位于两端：11/12 条时去掉首尾取中间 n 条。
+            if len(centers) < n:
+                return None
+            start = 1 if len(centers) in (n + 1, n + 2) else 0
+            sel = centers[start:start + n]
+            if len(sel) < n:
+                return None
+            diffs = [sel[k + 1] - sel[k] for k in range(n - 1)]
+            med = sorted(diffs)[len(diffs) // 2]
+            if med <= 0 or max(abs(d - med) for d in diffs) > 0.18 * med:
+                return None
+            return sel, med
+
+        rowclean = rowprof.copy()
+        thr0 = 0.30 * int(rowprof.max())
+        i = 0
+        while i < H:
+            if rowprof[i] > thr0:
+                j = i
+                while j + 1 < H and rowprof[j + 1] > thr0:
+                    j += 1
+                if j - i + 1 > 8:
+                    rowclean[i:j + 1] = 0
+                i = j + 1
+            else:
+                i += 1
+        cx = interior(groups_of(colprof, 0.30 * int(colprof.max())), 9)
+        ry = None
+        # 行中心用竖线的起止端点定标：竖线恰好从第 0 行贯穿到第 9 行（楚河处断开），
+        # 比横线峰更稳（横线在外框/浅皮肤下易多峰少峰）。取多条竖线端点的中位数。
+        tops, bottoms = [], []
+        colcenters = cx[0] if cx else groups_of(colprof, 0.30 * int(colprof.max()))
+        for cc in colcenters[2:7]:
+            x = int(round(cc))
+            if x < 16 or x > W - 16:
+                continue
+            thin = dark[:, x - 1:x + 2].all(axis=1)
+            wide_l = dark[:, x - 14:x - 9].any(axis=1)
+            wide_r = dark[:, x + 9:x + 14].any(axis=1)
+            strip = thin & ~wide_l & ~wide_r
+            ys_idx = np.nonzero(strip[int(0.15 * H):])[0] + int(0.15 * H)
+            if len(ys_idx) < 20:
+                continue
+            tops.append(int(ys_idx[0]))
+            bottoms.append(int(ys_idx[-1]))
+        if len(tops) >= 3:
+            top = int(np.median(tops))
+            bottom = int(np.median(bottoms))
+            span = bottom - top
+            if 0.40 * H <= span <= 0.80 * H:
+                sy = span / 9.0
+                ry = ([top + k * sy for k in range(10)], sy)
+        if ry and cx:
+            ys, sy = ry
+            xs, sx = cx
+            ys = [int(round(v)) for v in ys]
+            xs = [int(round(v)) for v in xs]
+        else:
+            fx = fit(colprof, 9, W * 0.07, W * 0.16)
+            fy = fit(rowclean, 10, H * 0.035, H * 0.085)
+            if not fx or not fy:
+                return None
+            xs, sx = fx
+            ys, sy = fy
         left = int(round(xs[0] - 0.55 * sx)) + w['left']
         top = int(round(ys[0] - 0.55 * sy)) + w['top']
         width = int(round((xs[-1] - xs[0]) + 1.10 * sx))
