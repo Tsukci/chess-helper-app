@@ -135,8 +135,9 @@ class ChessProcess:
                      # 否则 JJ 中局不显示 '.' 标记时会无限丢帧
                      kings_ok = (sum(r.count('k') for r in board_array) == 1
                                  and sum(r.count('K') for r in board_array) == 1)
-                     logger.debug(f"MARKER_MISSING check: k={sum(r.count('k') for r in board_array)} K={sum(r.count('K') for r in board_array)} kings_ok={kings_ok}")
-                     if is_start_red or is_start_black or kings_ok:
+                     board_empty = all(p == '-' for row in board_array for p in row)
+                     logger.debug(f"MARKER_MISSING check: k={sum(r.count('k') for r in board_array)} K={sum(r.count('K') for r in board_array)} kings_ok={kings_ok} empty={board_empty}")
+                     if is_start_red or is_start_black or kings_ok or board_empty:
                          logger.debug("忽视无标记警告(开局或局面完整)")
                          continue  
                 
