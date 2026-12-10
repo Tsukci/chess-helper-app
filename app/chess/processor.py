@@ -150,6 +150,14 @@ class ChessProcess:
         )
         board_array = _temporal_vote(board_array, _massive)
 
+        # 全空识别但画面明显有棋盘/棋子颜色 = 坏帧（区域错/遮挡），丢帧而非判结算，
+        # 避免错误帧把结算锁存锁死导致"过段时间就不行了"
+        if board_array is not None and not _massive and \
+                all(c == '-' for row in board_array for c in row) and \
+                self.recognizer.scene_has_pieces(img):
+            logger.debug("全空识别但画面有棋子颜色，判为坏帧丢弃")
+            return None, marker_coords, grid_hashes, False
+
         # 处理识别过程中的详情/警告
         is_massive_change = False
         if details:
@@ -675,39 +683,48 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
             item = process_queue.get()  # 阻塞等待任务
             if item == "STOP":
                 break
-            capture_time, screenshot = item
-            
-            # 过滤在 RETRY 之前截图的帧
-            if capture_time < context.discard_before_timestamp:
-                logger.debug(f"丢弃过期帧 (截图时间 {capture_time:.3f} < RETRY时间 {context.discard_before_timestamp:.3f})")
+            try:
+                capture_time, screenshot = item
+
+                # 过滤在 RETRY 之前截图的帧
+                if capture_time < context.discard_before_timestamp:
+                    logger.debug(f"丢弃过期帧 (截图时间 {capture_time:.3f} < RETRY时间 {context.discard_before_timestamp:.3f})")
+                    continue
+
+                result = ChessProcess.from_context(context)._process_image(screenshot, capture_time)
+                with result_lock:
+                    result_dict[capture_time] = result
+                    result_ready.notify_all()
+            except Exception as e:
+                # 单帧异常不能杀死工作线程，否则整条流水线永久停摆
+                logger.error(f"识别工作线程单帧异常(已跳过): {e}")
+            finally:
                 process_queue.task_done()
-                continue
-            
-            result = ChessProcess.from_context(context)._process_image(screenshot, capture_time)
-            with result_lock:
-                result_dict[capture_time] = result
-                result_ready.notify_all()
-            process_queue.task_done()
 
     def result_sort_worker():
         # 按时间戳给结果排序
         while True:
             if stop_event and stop_event.is_set():
                 break
-            with result_lock:
-                if not result_dict:
-                    result_ready.wait()
-                    if stop_event and stop_event.is_set():
-                        return
-                # 按时间戳排序，最早的最先处理
-                earliest_time = min(result_dict.keys())
-                process_result = result_dict.pop(earliest_time)
-                result_queue.put(process_result)
+            try:
+                with result_lock:
+                    if not result_dict:
+                        result_ready.wait()
+                        if stop_event and stop_event.is_set():
+                            return
+                    # 按时间戳排序，最早的最先处理
+                    earliest_time = min(result_dict.keys())
+                    process_result = result_dict.pop(earliest_time)
+                    result_queue.put(process_result)
+            except Exception as e:
+                logger.error(f"排序工作线程异常(已恢复): {e}")
+                time.sleep(0.2)
 
     def result_handler_worker():
         # 对不同局面状态分发处理
         last_result_time = time.time()
         last_valid_activity_time = time.time() # [Auto-Stop] 最后一次有效活动时间
+        settle_start = None
         
         while True:
             if stop_event and stop_event.is_set():
@@ -734,6 +751,23 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
                     # 否则下一局开始后助手已停摆，需要用户手动点开始。
                     if process_result.is_settlement_screen:
                         last_valid_activity_time = time.time()
+                    # 窗口在但帧被丢弃（坏帧/识别失败）也算对局仍在，避免局间误自动停止
+                    if process_result.board_array is None and not process_result.is_settlement_screen:
+                        last_valid_activity_time = time.time()
+                        # 结算/空盘持续过久可能是窗口移动后区域失效：定期重新锚定
+                        now = time.time()
+                        if settle_start is None:
+                            settle_start = now
+                        elif now - settle_start > 20.0:
+                            logger.warning("空盘/结算持续超过20秒，重新锚定棋盘区域")
+                            try:
+                                from app.chess.board_locator import BoardLocator
+                                BoardLocator().handle_locating_board_tasks()
+                            except Exception as e:
+                                logger.debug(f"re-locate failed: {e}")
+                            settle_start = now
+                    else:
+                        settle_start = None
                 
                 result_queue.task_done()
                 last_result_time = time.time()  # 更新最后获取结果的时间
@@ -743,6 +777,12 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
                 if current_time - last_result_time > 30.0:
                     message_bus.publish(Message(MessageType.RETRY_CAPTURE, "Keep-Alive"))
                     last_result_time = current_time  # 重置 Keep Alive 计时器
+                    # 监督：任何工作线程静默死亡都会让流水线永久停摆，这里自动复活
+                    for name, target in worker_specs:
+                        th = workers.get(name)
+                        if th is None or not th.is_alive():
+                            logger.warning(f"工作线程 {name} 已死亡，自动重启")
+                            spawn(name, target)
 
                 # [Smart Auto-Stop] 智能自动停止
                 # 如果连续 180秒 没有处理过任何"正常有效"的局面 (Valid Activity)，则停止
@@ -756,16 +796,22 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
                 logger.error(f"结果处理线程出错: {e}")
 
     threads = []
-    for _ in range(NUM_WORKERS): 
-        t = threading.Thread(target=process_worker, daemon=True) # 2个线程,负责识别与检查
+    worker_specs = []
+    workers = {}
+
+    def spawn(name, target):
+        t = threading.Thread(target=target, daemon=True, name=name)
         t.start()
+        workers[name] = t
         threads.append(t)
-    t = threading.Thread(target=result_sort_worker, daemon=True) # 1个线程,负责排序
-    t.start()
-    threads.append(t)
-    t = threading.Thread(target=result_handler_worker, daemon=True) # 1个线程,负责处理结果
-    t.start()
-    threads.append(t)
+        return t
+
+    for idx in range(NUM_WORKERS):
+        worker_specs.append((f"proc-{idx}", process_worker))
+        spawn(f"proc-{idx}", process_worker)
+    worker_specs.append(("sort", result_sort_worker))
+    spawn("sort", result_sort_worker)
+    spawn("handler", result_handler_worker)
 
     return threads
 

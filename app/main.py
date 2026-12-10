@@ -24,6 +24,18 @@ else:
 from app.chess.context import logger
 from app.ui.main_window import MainWindow
 
+# 线程静默死亡是"过段时间就不行了"的根因之一：把未捕获线程异常记入日志，便于定位
+import threading
+
+
+def _thread_excepthook(args):
+    name = args.thread.name if args.thread else "?"
+    logger.error(f"Uncaught thread exception in {name}: {args.exc_type.__name__}: {args.exc_value}")
+    logger.error("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+
+
+threading.excepthook = _thread_excepthook
+
 # 禁用ICC相关的警告
 QLoggingCategory.setFilterRules("qt.gui.icc.warning=false")
 

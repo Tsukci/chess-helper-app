@@ -325,6 +325,20 @@ class ChessRecognizer:
         self.last_board_array = None
         self.last_marker_coords = None
 
+    def scene_has_pieces(self, img):
+        """True when the captured scene actually contains board/piece colors.
+        Used to reject all-empty recognitions on garbage frames (wrong region,
+        occlusion) so they cannot latch the settlement state."""
+        try:
+            arr = np.frombuffer(img.bgra, np.uint8).reshape(img.height, img.width, 4)[:, :, :3].astype(int)
+        except Exception:
+            return False
+        b, g, r = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        cream = ((r > 200) & (g > 180) & (b > 140) & (r > b + 40)).mean()
+        wood = ((r > 150) & (r < 235) & (g > 110) & (g < 200) & (b > 60) & (b < 160) & (r > g + 15) & (g > b + 15)).mean()
+        maroon = ((r < 140) & (g < 95) & (r > g + 12)).mean()
+        return float(cream + wood + maroon) > 0.06
+
     def _apply_color_prior(self, pieceArray, resized_img, cell_boxes):
         """Correct red/black case using glyph pixel color, which separates cleanly
         on dark skins where the CNN color decision flips frame to frame."""
