@@ -130,32 +130,25 @@ class PositionChecker:
         
         # 需要检测时才统计将帅数量。结算画面上没有棋子，表现为将帅都为 0；
         # 识别偶发重复（count>1）属于误判，按非法局面处理，不应进入结算状态。
+        piece_count = sum(1 for row in board_array for piece in row if piece not in ('-', '.', 'covered'))
         king_count = sum(1 for row in board_array for piece in row if piece == 'k')
         general_count = sum(1 for row in board_array for piece in row if piece == 'K')
-        kings_missing = (king_count == 0 or general_count == 0)
-        
-        if kings_missing:
-            # 将帅丢失
-            if is_massive_change:
-                # 巨大变化 + 将帅丢失 = 进入结算状态
-                self.in_settlement_screen = True
-                logger.debug(f"进入结算画面 (巨大变化 + 将{king_count}个/帅{general_count}个)")
-            
-            if self.in_settlement_screen:
-                # 已在结算状态
-                logger.debug("保持结算画面状态")
-                self.consecutive_drops = 0  # 重置丢帧计数
-                return True
-        else:
-            # 将帅存在
-            if self.in_settlement_screen:
-                # 从结算状态恢复（新对局开始）
-                logger.debug("将帅恢复，退出结算状态")
+
+        # 结算状态只由"空盘"进入（上面的空棋盘分支）。将帅丢失属于局部识别误判，
+        # 不能据此再锁结算：否则一旦漏读将帅，活局会被永久当成结算画面卡死。
+        if self.in_settlement_screen:
+            # 活局恢复：盘上出现足够多棋子即退出结算，不要求将帅都被正确读出。
+            if piece_count >= 6:
+                logger.debug("棋子恢复，退出结算状态")
                 self.in_settlement_screen = False
-            
-            if is_massive_change:
-                # 巨大变化 + 将帅存在 = 可能是新对局
-                logger.debug("检测到巨大变化但将帅存在，可能是新对局")
+                return False
+            logger.debug("保持结算画面状态")
+            self.consecutive_drops = 0
+            return True
+
+        if king_count == 0 or general_count == 0:
+            # 将帅缺失：交给非法局面处理，不进入结算锁存。
+            return False
         
         return False
 
