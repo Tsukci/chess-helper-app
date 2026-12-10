@@ -149,8 +149,39 @@ class BoardLocator:
             print(f"Quartz窗口检测失败: {e}")
             return []
 
+    def _process_dpi_aware(self):
+        cached = getattr(self, "_dpi_aware_cache", None)
+        if cached is not None:
+            return cached
+        aware = False
+        # Qt/PySide6 通过 SetProcessDpiAwarenessContext 设置感知，
+        # 旧的 GetProcessDpiAwareness 会返回 E_INVALIDARG，需查线程上下文
+        try:
+            ctx = ctypes.windll.user32.GetThreadDpiAwarenessContext()
+            if ctx:
+                val = ctypes.windll.user32.GetAwarenessFromDpiAwarenessContext(ctx)
+                if val in (1, 2):
+                    aware = True
+        except Exception:
+            pass
+        if not aware:
+            try:
+                awareness = ctypes.c_int()
+                hr = ctypes.windll.shcore.GetProcessDpiAwareness(
+                    ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(awareness))
+                if hr == 0:
+                    aware = awareness.value in (1, 2)
+            except Exception:
+                aware = False
+        self._dpi_aware_cache = aware
+        return aware
+
     def _window_dpi_scale(self, hwnd):
         """获取窗口的 DPI 缩放系数（物理像素 / 逻辑点），失败时回退 1.0"""
+        # DPI-aware 进程（Qt/PySide6 会设置）GetWindowRect 已返回物理像素，
+        # 再乘缩放系数会把坐标放大两倍，导致截图区域飞出屏幕
+        if self._process_dpi_aware():
+            return 1.0
         try:
             dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
             if dpi:

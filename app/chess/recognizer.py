@@ -269,6 +269,7 @@ class ChessRecognizer:
         # 将帅唯一性与九宫约束：选中光环等 UI 特效可能把普通子误判成将帅，
         # 被拒绝的格子回退到概率最高的非将帅类别，避免整盘被判非法/结算。
         pieceArray = self._sanitize_kings(pieceArray, conf_map, probs_map, details)
+        pieceArray = self._sanitize_counts(pieceArray, conf_map, probs_map, details)
 
         # 检查是否无标记 (新增 MARKER_MISSING 检测)
         if not marker_coords:
@@ -347,6 +348,54 @@ class ChessRecognizer:
                     message=f"king fallback {king}->{new_class} at ({i},{j})",
                     confidence=new_conf,
                     piece_type=new_class
+                ))
+        return pieceArray
+
+    MAX_COUNTS = {'r': 2, 'n': 2, 'b': 2, 'a': 2, 'k': 1, 'c': 2, 'p': 5,
+                  'R': 2, 'N': 2, 'B': 2, 'A': 2, 'K': 1, 'C': 2, 'P': 5}
+
+    def _sanitize_counts(self, pieceArray, conf_map, probs_map, details):
+        """Cap each piece class at its legal maximum; reclassify the least
+        confident excess cells to their best still-legal alternative class."""
+        rows = len(pieceArray)
+        cols = len(pieceArray[0]) if rows else 0
+        class_map = self.context.piece_recognizer.class_map
+        counts = {}
+        where = {}
+        for i in range(rows):
+            for j in range(cols):
+                c = pieceArray[i][j]
+                if c == '-':
+                    continue
+                counts[c] = counts.get(c, 0) + 1
+                where.setdefault(c, []).append((i, j))
+        for cls in list(counts):
+            over = counts[cls] - self.MAX_COUNTS.get(cls, 0)
+            if over <= 0:
+                continue
+            cells = sorted(where[cls], key=lambda p: conf_map.get(p, 1.0))
+            for (i, j) in cells[:over]:
+                probs = probs_map.get((i, j))
+                new, best_p = '-', -1.0
+                if probs:
+                    for idx, p in enumerate(probs):
+                        c2 = class_map[str(idx)]
+                        if c2 in ('.', 'covered', '-'):
+                            continue
+                        if counts.get(c2, 0) >= self.MAX_COUNTS.get(c2, 0):
+                            continue
+                        if p > best_p:
+                            new, best_p = c2, float(p)
+                pieceArray[i][j] = new
+                counts[cls] -= 1
+                if new != '-':
+                    counts[new] = counts.get(new, 0) + 1
+                details.append(RecognitionDetail(
+                    type=RecognitionErrorType.LOW_CONFIDENCE,
+                    position=(i, j),
+                    message=f"count fallback {cls}->{new} at ({i},{j})",
+                    confidence=best_p if best_p > 0 else 0.0,
+                    piece_type=new
                 ))
         return pieceArray
 

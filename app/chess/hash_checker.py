@@ -34,6 +34,14 @@ class StableFrameDetector:
         # 计算整图 dHash
         curr_hash = imagehash.dhash(frame, hash_size=self.hash_size)
 
+        # 强制输出（重试截图）不受稳定门限制，避免动画皮肤下永远凑不齐稳定帧
+        if force_output:
+            self.prev_hash = curr_hash
+            self.last_confirmed_hash = curr_hash
+            self.buffer.clear()
+            self.buffer.append(curr_hash)
+            return frame
+
         # 如果与上一帧差异太小，直接当成重复帧
         if self.prev_hash is not None:
             if (self.prev_hash - curr_hash) <= self.diff_threshold:

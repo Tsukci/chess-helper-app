@@ -195,14 +195,13 @@ class ChessCaptureManager:
                 with mss.mss() as sct:
                     board_screenshot = sct.grab(_int_region(board_region))
                 
-                # 使用全局函数处理截图
-                stable_frame, curr_hash = filter_stable_frame(board_screenshot, "[continuous]")
-                
-                # 如果检测到稳定帧，则入队
-                if stable_frame is not None:
-                    # current_turn = None # 连续模式下的轮次由 processor 结合 marker 动态推断
-                    self.process_queue.put((capture_time, board_screenshot))
-                    self.last_capture_time = time.time()
+                # 连续模式每帧入队：皮肤光环/标记呼吸动画会让整图哈希持续波动，
+                # 稳定门会饿死识别线程；增量识别缓存保证静止画面开销极低
+                self._dbg_n = getattr(self, '_dbg_n', 0) + 1
+                if self._dbg_n % 30 == 1:
+                    print(f"[continuous] region={board_region}", flush=True)
+                self.process_queue.put((capture_time, board_screenshot))
+                self.last_capture_time = time.time()
                 
                 time.sleep(interval)
             except Exception as e:
