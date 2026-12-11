@@ -9,6 +9,12 @@ app/images/board/
 app/images/jj/
 app/images/tiantian/
 
+# Fine-tuning workspace (isolated: backups, samples, trained products stay local)
+retrain/
+
+# Runtime state (do not commit)
+app/json/game_config.json
+
 # C extensions
 *.so
 
