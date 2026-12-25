@@ -10,7 +10,7 @@
 - **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。**只读屏幕、只在自己窗口显示，不注入游戏进程、不模拟点击、不自动走子。**
 - **仓库**：`D:\Doubao\chess-helper-app`；远端 `https://github.com/Tsukci/chess-helper-app.git`，分支 `main`（另有远端分支 `ui-MatteRetro`，非主线，勿误推）。
 - **运行环境**：Windows 11，物理屏 2520×1680、缩放 175%（Qt 逻辑 1440×960）；Python 3.10.22，虚拟环境 `.venv`（其 `base_prefix` 是共享 conda 环境 `D:\miniconda\envs\myenv`，**不要删除/改动该 conda 环境**）；依赖锁定见 `requirements-windows-lock.txt`。
-- **当前状态（2026-12-26 00:15 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 重新启动实例成功（窗口可见、识别线程与引擎线程在跑）。**启动很慢**（进程到窗口约 1 分钟，疑似机器高负载/OEM 性能模式，未发现代码崩溃）。
+- **当前状态（2026-12-26 00:15 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 重新启动实例成功（窗口可见、识别线程与引擎线程在跑）。**启动很慢**（进程到窗口约 1 分钟，疑似机器高负载/OEM 性能模式，未发现代码崩溃）。2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出（`gui_out2.log` 末行「手动定位已取消」，两个重定向日志均无 Traceback），此后未再启动；GitHub 推送期间（00:2x）确认无 `main.py`/`git`/GCM 残留进程。
 - **本次提交（2026-12-26）**：把 12-19～12-21 的全部未提交代码改动、配置校准值、`docs/` 文档、依赖锁、retrain 文本资产（脚本/标注/笔记）整理后提交推送；二进制/训练集/引擎/虚拟环境仍不入库。
 - **最容易踩的坑**：
   1. 坐标有两套：`board_coords` 是 **800×900 归一化画布坐标**；`regions.board` 是**物理屏幕像素**。
@@ -367,7 +367,17 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - `retrain/` 下的文本资产（`*.py/*.md/*.json/*.txt`，含训练脚本、诊断脚本、标注与 `NOTES.md`）；二进制/截图仍忽略。
   - `.gitignore` 更新：放行 retrain 文本、忽略根目录临时诊断图与 `profile.txt`；**移除了对 `app/json/game_config.json` 的忽略行**——该文件早已被跟踪（ignore 对已跟踪文件无效），且其中校准值对其它 AI 接手有参考价值，故显式继续跟踪；运行时它仍会被改写，提交前留意 diff。
 - 明确**不提交**：`.venv/`（约 1.4 GB）、`app/Pikafish/`（约 55 MB 引擎）、`retrain/**/*.onnx|*.data|*.png|*.jpg`、`__pycache__/`、`*.log`、根目录 `cell_*.png/live_*.png/region_look.png/win_now.png/diag_left.py` 等本地临时物。
-- 远端：`https://github.com/Tsukci/chess-helper-app.git`；本机 git 用户为 `Tsukci`（邮箱见 `git config user.email`，与历史提交一致）；凭据走 Git Credential Manager（2026-12-25 已重新授权 GitHub MCP 连接器，git 推送优先用本机 GCM 凭据；若 GCM 失败，可经 `tool_search` 加载 `mcp__github_oauth__` 系列工具作为 API 备用，但大量二进制不适合走 Contents API）。
+- 远端：`https://github.com/Tsukci/chess-helper-app.git`（**public**，fork 自 `YoungerIOS/chess-helper-app`）；本机 git 用户为 `Tsukci`（邮箱见 `git config user.email`，历史提交均如此，邮箱随公开提交元数据可见）；凭据走 Git Credential Manager（Windows 凭据管理器存有 `git:https://github.com`（User=Tsukci）与 `x-access-token` 两条）。
+- **2026-12-26 推送结果**：`d0a5c1e` 已成功推送到 `origin/main`（`7b2ca21..d0a5c1e`），本地与远端一致；`docs/AI_HANDOFF.md`、`docs/CONFIG.md`、`requirements-windows-lock.txt` 经 raw.githubusercontent.com 匿名访问验证均为 HTTP 200。
+- **推送网络（本机已验证可用）**：直连 github.com 慢（约 15 s）且 `git push` 曾报 `Recv failure: Connection was reset`；本机 v2rayN 的 SOCKS5 端口 `127.0.0.1:10808` 处于监听，可仅对单条 git 命令挂代理（**不要改 v2rayN 的进程/配置/订阅，也不必改全局 git config**）：
+
+  ```powershell
+  git -c http.proxy=socks5h://127.0.0.1:10808 -c https.proxy=socks5h://127.0.0.1:10808 `
+    push https://Tsukci@github.com/Tsukci/chess-helper-app.git main
+  ```
+
+  URL 中带 `Tsukci@` 可指定账号、避免 GCM 弹「Select an account」窗口；若 GCM 交互窗口在无人值守时阻塞，可改用 `tool_search` 加载 `mcp__github_oauth__` 系列工具走 GitHub API 作为备用（Contents API 不适合大批量或二进制文件；API 方式会在远端生成不同 SHA 的新提交，之后需 `git fetch` 并 rebase/reset 对齐，避免分叉）。
+- **公开仓库注意**：`app/models/jj_piece_model.onnx`（约 9 MB，微调模型）与 `tt_piece_model.onnx`（约 8.5 MB）在更早提交 `7b2ca21` 中已被跟踪，随本次推送一并公开；`retrain/review/labels.json`、`manifest.json` 为棋盘标注坐标（无微信头像/昵称），本次入库。若日后不希望公开模型或标注，需先将仓库转为私有，或用 `git filter-repo` 清理全部历史后强推（会重写 SHA，需同步所有克隆与 `ui-MatteRetro` 分支）。
 
 ---
 
