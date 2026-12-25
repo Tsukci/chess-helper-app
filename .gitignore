@@ -9,11 +9,29 @@ app/images/board/
 app/images/jj/
 app/images/tiantian/
 
-# Fine-tuning workspace (isolated: backups, samples, trained products stay local)
-retrain/
+# Fine-tuning workspace: share code/notes/labels (text assets), but keep
+# datasets, trained ONNX products, external .onnx.data and screenshots local.
+/retrain/**
+!/retrain/**/
+!/retrain/**/*.py
+!/retrain/**/*.md
+!/retrain/**/*.json
+!/retrain/**/*.txt
 
-# Runtime state (do not commit)
-app/json/game_config.json
+# Runtime config: intentionally tracked as the calibrated reference for the
+# current Windows/JJ setup. The app rewrites this file at runtime (atomic replace).
+# app/json/game_config.json
+
+# Local one-off debug artifacts at repo root (scratch screenshots / scripts)
+/cell_*.png
+/live_*.png
+/region_look.png
+/win_now.png
+/diag_left.py
+/gui_*.log
+
+# Derived profiling dump (raw py-spy output; conclusions live in AI_HANDOFF.md)
+/retrain/work/profile.txt
 
 # C extensions
 *.so

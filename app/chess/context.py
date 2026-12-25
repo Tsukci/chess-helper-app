@@ -121,6 +121,7 @@ class ChessContext:
     discard_before_timestamp: float = 0.0  # RETRY时设置，过滤在此时间之前截图的帧
     _theme: str = "light"  # 当前主题
     _side_lock: str = "auto"  # 己方颜色锁定: auto / red / black
+    _auto_restart_minutes: float = 30.0  # 定时清理重启间隔（分钟，<=0 关闭）
     
     
     def __post_init__(self):
@@ -187,6 +188,12 @@ class ChessContext:
             self._side_lock = config.get('side_lock', 'auto')
             if self._side_lock not in ('auto', 'red', 'black'):
                 self._side_lock = 'auto'
+
+            # 定时清理重启间隔（分钟，<=0 表示关闭）
+            try:
+                self._auto_restart_minutes = float(config.get('auto_restart_minutes', 30))
+            except (TypeError, ValueError):
+                self._auto_restart_minutes = 30.0
             
             # 预加载当前平台的模型
             _ = self.piece_recognizer
@@ -244,6 +251,8 @@ class ChessContext:
             config['theme'] = self._theme
             # 保存己方颜色锁定
             config['side_lock'] = self._side_lock
+            # 保存定时清理重启间隔
+            config['auto_restart_minutes'] = self._auto_restart_minutes
             
             # 获取引擎参数的副本
             with self._engine_params_lock:
@@ -435,6 +444,20 @@ class ChessContext:
         """设置当前主题"""
         self._theme = value
         self.save_config()
+
+    @property
+    def auto_restart_minutes(self) -> float:
+        """定时清理重启间隔（分钟，<=0 表示关闭）"""
+        return self._auto_restart_minutes
+
+    @auto_restart_minutes.setter
+    def auto_restart_minutes(self, value: float) -> None:
+        """设置定时清理重启间隔并持久化"""
+        try:
+            self._auto_restart_minutes = float(value)
+            self.save_config()
+        except (TypeError, ValueError):
+            pass
 
 
 # 创建全局上下文实例

@@ -1,63 +1,118 @@
+# 象棋助手（Chess Helper）· Windows 本机版
 
-# 象棋助手 (Chess Helper)
+一款中国象棋辅助工具：实时识别微信小程序 **JJ象棋**（并适配 **天天象棋**）的棋盘，调用 **Pikafish** 象棋引擎计算推荐着法，在独立的置顶窗口中显示棋盘镜像、推荐走法与走子箭头。
 
-一款智能的中国象棋辅助工具，支持微信小程序平台 **JJ象棋** 和 **天天象棋** 直接使用，无需使用改造的官方客户端，无封号风险。利用计算机视觉技术和强大的Pikafish象棋引擎，为您提供实时的局势分析与着法推荐。
-
----
-
-## 📸 功能演示 (Demo)
-
-### 自动识别与实时分析
-程序能够自动检测游戏窗口，精准定位棋盘，并实时显示最佳着法路线。
-![实时分析演示](demo.gif)
-
-计算速度快，引擎参数可调。
-![窗口跟随演示](demo_2.gif)
+> 本仓库是在上游开源项目基础上的 **Windows 本地 fork**，重点适配了微信小程序窗口、高 DPI 屏幕、JJ 皮肤识别与长时间稳定运行。
+> 工具只读取屏幕画面并在自己的窗口中显示建议，**不注入游戏进程、不模拟点击、不自动走子**。任何第三方辅助都可能违反游戏用户协议，使用风险自负；仅供学习交流。
 
 ---
 
-## ✨ 主要功能 (Key Features)
+## 文档导航（给使用者与接手 AI）
 
--   **🤖 全自动平台检测**:
-    -   无需手动选择，自动识别当前运行的游戏（支持 JJ象棋、天天象棋）。
-    -   支持断线重连，游戏重启后自动恢复分析。
-
--   **🎯 动态棋盘定位**:
-    -   **4K/Retina 支持**: 完美适配高分辨率屏幕，坐标识别精准。
-    -   **智能跟随**: 窗口移动或缩放时，自动计算新的棋盘区域，无需人工干预。
-    -   **抗干扰**: 采用霍夫圆变换与颜色过滤算法，排除背景干扰，精准锁定棋子。
-
--   **💡 强大引擎内核**:
-    -   内置高性能 **Pikafish** 象棋引擎。
-    -   支持 **深度优先**与**时间优先**两种分析模式。
-    -   可自定义思考层数与时间限制，满足不同场景需求。
-
--   **🛡️ 稳健运行**:
-    -   **防误触机制**: 智能识别结算画面与异常遮挡，避免错误着法推荐。
-    -   **多线程架构**: 界面流畅，分析过程不卡顿。
+- 📘 **[`docs/AI_HANDOFF.md`](docs/AI_HANDOFF.md)**：AI/开发者交接文档——架构、线程模型、模块地图、调试命令、已知坑、后续待办（**接手前先读**）。
+- ⚙️ **[`docs/CONFIG.md`](docs/CONFIG.md)**：配置文件与路径逐项说明（`game_config.json`、日志、窗口状态、引擎、模型、环境变量）。
+- 🧠 **[`retrain/work/NOTES.md`](retrain/work/NOTES.md)**：棋子识别模型微调记录与训练/回滚流程（历史文档）。
 
 ---
 
-## 🛠️ 安装与使用 (Installation & Usage)
+## 功能特性
 
-### 环境要求
--   macOS 12+ (支持 Intel 与 Apple Silicon)
--   Python 3.10+
-
-### 快速开始
--   下载安装客户端dmg文件
-
-### 自行编译
--   若有兴趣和技术能力，可以参考Pikafish开源引擎文档，自行编译Windows平台的引擎文件：https://github.com/official-pikafish/Pikafish
--   将编译好的引擎文件中的src目录放入本项目`chess-helper-app/app/Pikafish`目录下
--   下载本项目，安装依赖，执行`pip install -r requirements.txt`
--   运行`python app/main.py`即可使用
--   如有需要，可以使用`pyinstaller ChessHelper.spec --noconfirm`打包客户端
+- **自动窗口识别与跟随**：按窗口标题查找 JJ象棋/天天象棋，窗口移动、缩放后实时换算棋盘区域；支持高 DPI（本机 2520×1680 @175%）。
+- **自动棋盘标定**：格线投影 + 圆盘连通域 + Hough 直线多重检测，适配多种棋盘皮肤；失败时按经验比例兜底，也支持手动两点定位。
+- **棋子识别**：ONNX 微调模型（JJ 16 类，炮/卒/兵/砲混淆已解决，留出集准确率约 99.6%），多帧投票与合法性后处理。
+- **Pikafish 引擎**：支持 depth / movetime 两种思考预算，崩溃自动重启，FEN 异常时裸局面重试。
+- **稳健运行**：结算画面/异常遮挡 latch 防误判卡死；ONNX/OpenCV 线程限流避免占满 CPU；默认每 30 分钟自动拉起新进程清理内存/线程。
+- **窗口可自由缩放并记忆位置**：自动避开顶部置顶工具栏与底部停靠栏。
+- **双主题、棋盘皮肤切换、己方颜色锁定、手动刷新/重定位**等 UI 功能。
 
 ---
 
-## 🤝 贡献与反馈
-欢迎提交 Issue 或 Pull Request 来帮助改进这个项目！
+## 快速开始（Windows 10/11）
 
-## 📄 许可证
-本项目采用 MIT 许可证。仅供学习交流使用，请勿用于商业用途或破坏游戏公平性。
+### 1. Python 环境
+
+- 需要 Python 3.10（本机实测 3.10.22）。
+- 推荐在仓库根目录创建虚拟环境：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-windows.txt
+# 若要完全复现本机版本：
+# .\.venv\Scripts\python.exe -m pip install -r requirements-windows-lock.txt
+```
+
+> 本机现有 `.venv` 的 base 环境是共享 conda 环境 `D:\miniconda\envs\myenv`，请勿删除或改动该 conda 环境。
+
+### 2. 放置 Pikafish 引擎（仓库不含引擎二进制）
+
+下载 Windows 版 [Pikafish](https://github.com/official-pikafish/Pikafish)，把
+
+- `pikafish.exe`
+- `pikafish.nnue`
+
+放到 `app\Pikafish\src\`（或运行后放到 `%APPDATA%\ChessHelper\Pikafish\`）。详见 [`docs/CONFIG.md` §6](docs/CONFIG.md)。
+
+### 3. 打开游戏并进入对局
+
+在微信中打开 **JJ象棋** 小程序，**进入一局实际对局**（停在大厅/结算页无法定位棋盘）。
+
+### 4. 启动助手
+
+双击 **`启动助手.bat`**，或命令行：
+
+```powershell
+cd D:\Doubao\chess-helper-app
+.\.venv\Scripts\python.exe -u app\main.py
+```
+
+启动可能需要几十秒（机器繁忙时更久），窗口出现后会自动定位棋盘并开始分析。
+
+> 排查问题时建议带日志重定向启动，见 [`docs/AI_HANDOFF.md` §4.1](docs/AI_HANDOFF.md)。
+
+---
+
+## 目录结构（简版）
+
+```
+chess-helper-app/
+├─ app/
+│  ├─ main.py                 # 入口（OpenCV 线程限制、引擎复制、异常钩子）
+│  ├─ ui/                     # PySide6 主窗口、棋盘绘制、手动定位器
+│  ├─ chess/                  # 定位、识别、处理器、checker、引擎、截图、配置上下文
+│  ├─ models/                 # JJ/TT ONNX 棋子模型 + 类别映射
+│  ├─ json/game_config.json   # 主配置（运行时会自动改写，见 CONFIG.md）
+│  ├─ themes/                 # 深色/浅色 QSS
+│  ├─ tools/                  # 路径、日志、工具函数
+│  └─ Pikafish/src/           # 引擎 exe + nnue（需自行下载，git 忽略）
+├─ docs/                      # AI_HANDOFF.md / CONFIG.md
+├─ retrain/                   # 模型微调与诊断工作区（文本资产入库，二进制/截图忽略）
+├─ demo.gif / demo_2.gif      # 演示动图
+├─ requirements-windows.txt   # Windows 依赖
+├─ requirements-windows-lock.txt  # 本机实测版本锁定
+└─ 启动助手.bat
+```
+
+---
+
+## 常见问题（速查）
+
+| 现象 | 处理 |
+|---|---|
+| 双击后很久没窗口 | 启动可能需约 1 分钟（高负载时更慢）；用任务管理器/`Get-CimInstance ... main.py` 确认进程在，不要重复开多个实例 |
+| 提示未检测到游戏窗口 | 确认 JJ象棋小程序窗口标题为「JJ象棋」且未最小化；微信宿主窗口合并时稍等自动打分匹配 |
+| 提示还没有开始对局 | 进入实际对局棋盘，不要停在大厅/结算页 |
+| 棋盘偏移、裁掉一排/一列 | 窗口移动后会自动重标定；仍异常则用菜单「重新定位」手动框选，或删除 `game_config.json` 中 `JJ.regions` 后重启 |
+| 窗口被顶部栏挡住/缩不回去 | 拖动窗口边缘可自由缩放；位置异常时删除 `%APPDATA%\ChessHelper\window_state.json` 重启 |
+| 卡顿、CPU 占满 | 已限制 ONNX/OpenCV 线程；确认没有多开实例；必要时用 py-spy 采样（AI_HANDOFF §4.5），并留意 OEM 性能模式弹窗 |
+| 引擎不出着法 | 检查 `app\Pikafish\src\pikafish.exe` 与 `pikafish.nnue` 是否齐全；depth 模式实际为 3–10 秒时间预算，可在参数菜单切 movetime |
+| 想看详细日志 | 文件日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`；DEBUG/print 需重定向 stdout 启动 |
+
+更多细节见 [`docs/AI_HANDOFF.md`](docs/AI_HANDOFF.md) 与 [`docs/CONFIG.md`](docs/CONFIG.md)。
+
+---
+
+## 免责声明与许可证
+
+- 本项目采用 MIT 许可证（见 `LICENSE`），仅供学习交流。
+- 请遵守游戏用户协议与当地法律法规；因使用本工具产生的账号封禁、纠纷等后果由使用者自行承担。
+- 上游项目（macOS 版）的功能演示与说明可参考 Git 历史中的原始 README。

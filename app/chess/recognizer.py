@@ -132,11 +132,11 @@ class ChessRecognizer:
         # 格点会被整体拉伸（底排/右列偏移可达数十像素），导致大面积漏识别。
         h_res = resized_img.shape[0] - 2 * pad
         w_res = resized_img.shape[1] - 2 * pad
-        y0, yN = y_array[0], y_array[-1]
-        y_margin = y0 / 900.0
+        # 格点坐标是 800x900 画布上的线性比例：直接按画布宽高线性映射到实际裁剪区。
+        # 不再对纵坐标做“上下等边距”的特殊重排——当皮肤把棋盘偏移出经验带时，该重排
+        # 会把底排整体上移十余像素，导致将帅/底排棋子被裁偏而判非法。
         def _y_center(i):
-            frac = (y_array[i] - y0) / (yN - y0) if yN > y0 else 0.0
-            return int(round(y_margin * h_res + frac * (1 - 2 * y_margin) * h_res)) + pad
+            return int(round(y_array[i] / 900.0 * h_res)) + pad
         def _x_center(j):
             return int(round(x_array[j] / 800.0 * w_res)) + pad
 

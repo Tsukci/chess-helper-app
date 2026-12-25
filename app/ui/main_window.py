@@ -3,8 +3,10 @@ import queue
 import threading
 import sys
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QApplication, QMenu)
-from PySide6.QtCore import Qt, QSize, QPoint, QTimer, QEvent, QObject, Signal
+                             QLabel, QPushButton, QApplication, QMenu, QSizePolicy)
+from PySide6.QtCore import Qt, QSize, QPoint, QTimer, QEvent, QObject, Signal, QByteArray
+import json
+import subprocess
 from PySide6.QtGui import QFont, QKeyEvent, QCursor, QPixmap, QIcon
 from pynput import mouse
 from app.tools.utils import resource_path
@@ -36,6 +38,12 @@ class MainWindow(QMainWindow):
         # 将屏幕尺寸保存到上下文对象中，供其他模块使用
         context.screen_size = (screen_width, screen_height)
         
+        # 可用工作区：扣掉顶部工具栏/任务栏之后真正能摆窗口的区域。
+        # 用整块屏幕高度算尺寸会让窗口比能显示的地方还高：拖上去标题栏被顶栏挡住，拖下来底部出界。
+        avail = screen.availableGeometry().intersected(screen.geometry())
+        self._avail_geometry = avail
+        avail_height = max(480, avail.height())
+        
         # 加载棋盘图片并计算其宽高比
         # 使用存在的图片计算比例，避免因文件缺失导致窗口比例异常
         board_img = QPixmap(resource_path('images', 'media', 'chessboard3.png'))
@@ -44,8 +52,8 @@ class MainWindow(QMainWindow):
         else:
             board_ratio = board_img.width() / board_img.height()
         
-        # 使用屏幕高度 x 80% x 0.56 作为窗口宽度, 看着更协调些,
-        nice_height = int(screen_height * 0.8)
+        # 使用可用高度 x 80% x 0.56 作为窗口宽度, 看着更协调些,
+        nice_height = int(avail_height * 0.8)
         width = int(nice_height * 0.56)
         
         # 计算棋盘图片在窗口中的实际高度
@@ -63,16 +71,25 @@ class MainWindow(QMainWindow):
         # 设置窗口高度为棋盘高度加上其他UI元素的高度
         height = board_height + other_heights
         
+        # 留出标题栏和边框的高度，保证整个外框能完整放进可用区域
+        frame_extra = 56
+        max_client_height = max(300, avail_height - frame_extra)
+        if height > max_client_height:
+            height = max_client_height
+            board_height = max(80, height - other_heights)
+            width = int(board_height * board_ratio)
+        
         print(f"Screen size: {screen_width}x{screen_height}")
+        print(f"Work area: {avail.x()},{avail.y()} {avail.width()}x{avail.height()}")
         print(f"Window size: {width}x{height}")
         
-        # 设置窗口固定大小
-        self.setFixedSize(width, height)
+        # 不再 setFixedSize：允许拖动窗口边缘自由缩放（之前锁死尺寸，太大时缩不回去）
+        self.setMinimumSize(380, 460)
+        self.resize(width, height)
         
-        # 设置窗口初始位置（屏幕左上角，距离左边缘20像素，距离上边缘50像素）
-        window_x = 20
-        window_y = 50
-        self.move(window_x, window_y)
+        # 窗口位置/大小优先用上次保存的，没有就用默认位置（可用区域左上角内缩 20px）
+        if not self._restore_window_state():
+            self.move(avail.left() + 20, avail.top() + 20)
         
         # 创建中央部件
         central_widget = QWidget()
@@ -92,6 +109,12 @@ class MainWindow(QMainWindow):
         # 初始化上下文
         context.load_config()
         self.engine_params = context.get_engine_params()
+        
+        # 定时清理重启：连轴跑久了内存/线程会涨，隔一段时间自动换一个新进程
+        self._auto_restart_timer = QTimer(self)
+        self._auto_restart_timer.setSingleShot(True)
+        self._auto_restart_timer.timeout.connect(self._auto_restart)
+        self._schedule_auto_restart()
         
         # 连接信号与槽
         self.resume_polling_signal.connect(lambda: self.check_platform_change(notify_always=False, schedule_next=True))
@@ -144,10 +167,11 @@ class MainWindow(QMainWindow):
         
         main_layout.addLayout(middle_buttons_layout)
         
-        # 中间棋盘区域
+        # 中间棋盘区域（stretch=1：窗口放大/缩小时由棋盘区吸收高度变化）
         self.board_display = BoardDisplay()
-        # 移除固定高度设置，让棋盘自适应图片大小
-        main_layout.addWidget(self.board_display)
+        self.board_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.board_display.setMinimumHeight(100)
+        main_layout.addWidget(self.board_display, 1)
         
         # 底部控制区域
         control_layout = QHBoxLayout()
@@ -890,6 +914,113 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'param_btn'):
             self.param_btn.setIcon(arrow_icon)
     
+    # ---------- 定时清理重启 ----------
+
+    def _schedule_auto_restart(self):
+        """按配置的间隔（分钟，<=0 关闭）安排下一次自动重启。"""
+        minutes = getattr(context, 'auto_restart_minutes', 30) or 0
+        try:
+            minutes = float(minutes)
+        except (TypeError, ValueError):
+            minutes = 30.0
+        if minutes > 0:
+            self._auto_restart_timer.start(max(1000, int(minutes * 60 * 1000)))
+            print(f"定时清理重启: {minutes:g} 分钟后自动重启", flush=True)
+
+    def _auto_restart(self):
+        """定时清理重启：拉起一个新进程，再让当前进程正常退出。"""
+        try:
+            script = os.path.abspath(sys.argv[0])
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            venv_python = os.path.join(root, ".venv", "Scripts", "python.exe")
+            python_exe = venv_python if os.path.exists(venv_python) else sys.executable
+            args = [python_exe, "-u", script] + sys.argv[1:]
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(args, cwd=root, creationflags=flags, close_fds=True)
+            print("定时清理重启：已拉起新进程，旧进程退出", flush=True)
+        except Exception as e:
+            print(f"定时清理重启失败: {e}", flush=True)
+            return
+        self.on_exit()
+
+    # ---------- 窗口几何：记忆上次位置/大小，并防止被顶部工具栏挡住 ----------
+
+    def _window_state_path(self):
+        from app.tools.utils import app_data_path
+        return app_data_path("window_state.json")
+
+    def _restore_window_state(self):
+        """读取上次保存的位置和大小并恢复；没有记录或恢复失败返回 False。"""
+        try:
+            path = self._window_state_path()
+            if not os.path.exists(path):
+                return False
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+            geom_b64 = data.get("geometry")
+            if not geom_b64:
+                return False
+            if not self.restoreGeometry(QByteArray.fromBase64(str(geom_b64).encode("ascii"))):
+                return False
+            self._clamp_to_screen()
+            return True
+        except Exception as e:
+            print(f"恢复窗口位置失败: {e}")
+            return False
+
+    def _save_window_state(self):
+        """保存当前窗口的位置和大小，下次启动沿用。"""
+        try:
+            path = self._window_state_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data = {}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f) or {}
+                except Exception:
+                    data = {}
+            data["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            tmp_path = path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp_path, path)
+        except Exception as e:
+            print(f"保存窗口位置失败: {e}")
+
+    def _clamp_to_screen(self):
+        """把窗口拉回可用区域内：标题栏不能到顶部工具栏下面，窗口也不能整个跑出屏幕。"""
+        avail = getattr(self, "_avail_geometry", None)
+        if avail is None:
+            return
+        fg = self.frameGeometry()
+        if fg.width() <= 0 or fg.height() <= 0:
+            return
+        keep = 100  # 至少留 100px 在屏幕可见范围内，保证还能抓到窗口
+        x = fg.left()
+        y = fg.top()
+        y = max(y, avail.top())
+        y = min(y, avail.bottom() - keep)
+        x = max(x, avail.left() - fg.width() + keep)
+        x = min(x, avail.right() - keep)
+        if x != fg.left() or y != fg.top():
+            self.move(self.x() + (x - fg.left()), self.y() + (y - fg.top()))
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        # 拖动时不允许标题栏钻到顶部工具栏下面（它置顶显示，盖住后标题栏就再也点不到了）
+        if getattr(self, "_geom_snap_guard", False):
+            return
+        avail = getattr(self, "_avail_geometry", None)
+        if avail is None:
+            return
+        if self.y() < avail.top():
+            self._geom_snap_guard = True
+            try:
+                self.move(self.x(), avail.top())
+            finally:
+                self._geom_snap_guard = False
+
     def on_exit(self):
         """优雅安全规范地退出程序"""
         # 停止所有线程和监听器
@@ -902,6 +1033,7 @@ class MainWindow(QMainWindow):
         context.quit_engine()
         
         # 保存配置
+        self._save_window_state()
         context.save_config()
         
         # 优雅退出
@@ -930,6 +1062,9 @@ class MainWindow(QMainWindow):
         
         # 完全退出引擎
         context.quit_engine()
+        
+        # 记住当前窗口位置和大小
+        self._save_window_state()
         
         super().closeEvent(event)
 

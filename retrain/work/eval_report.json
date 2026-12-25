@@ -1,0 +1,7 @@
+{
+ "train": 771,
+ "val": 249,
+ "orig_val_acc": 0.9799196787148594,
+ "finetuned_val_acc": 0.9959839357429718,
+ "stage": "head"
+}

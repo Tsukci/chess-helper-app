@@ -49,47 +49,47 @@
     "JJ": {
         "board_coords": {
             "x": [
-                44,
-                133,
+                48,
+                135,
                 222,
-                311,
-                400,
-                489,
-                578,
-                667,
-                756
+                309,
+                396,
+                483,
+                570,
+                657,
+                744
             ],
             "y": [
-                44,
-                130,
-                216,
-                302,
-                388,
-                474,
-                560,
-                646,
-                732,
-                818
+                53,
+                141,
+                229,
+                317,
+                406,
+                494,
+                583,
+                671,
+                759,
+                847
             ]
         },
         "regions": {
             "board": {
-                "left": -925.2,
-                "top": 261.7,
-                "width": 408.9,
-                "height": 438.9
+                "left": 1300,
+                "top": 436,
+                "width": 679,
+                "height": 754
             },
             "avatar_upper": {
-                "left": -925.2,
-                "top": 119.5,
-                "width": 90.0,
-                "height": 90.0
+                "left": 1300,
+                "top": 193,
+                "width": 159,
+                "height": 159
             },
             "avatar_lower": {
-                "left": -598.0,
-                "top": 755.4,
-                "width": 90.0,
-                "height": 90.0
+                "left": 1876,
+                "top": 1280,
+                "width": 159,
+                "height": 159
             }
         }
     },
@@ -97,9 +97,11 @@
     "analysis_mode": "continuous",
     "board_index": 2,
     "theme": "dark",
+    "side_lock": "auto",
+    "auto_restart_minutes": 30.0,
     "engine_params": {
         "movetime": "3000",
-        "depth": "23",
+        "depth": "20",
         "goParam": "depth"
     }
 }

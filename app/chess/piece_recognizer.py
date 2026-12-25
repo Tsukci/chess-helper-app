@@ -23,8 +23,16 @@ class ChessPieceRecognizer:
             self.class_map = json.load(f)
         
         # 创建 ONNX Runtime 推理会话 w/ CPUExecutionProvider (避免依赖 CoreML/CUDA)
+        # 限制线程池：默认按核数(16)开 intra-op 线程且自旋空转，识别循环 5 帧/秒时
+        # 这些线程几乎一直在忙等，能吃掉十几个核 → 整机卡顿。2 线程 + 关自旋即可。
+        session_options = ort.SessionOptions()
+        session_options.intra_op_num_threads = 2
+        session_options.inter_op_num_threads = 1
+        session_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        session_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         self.session = ort.InferenceSession(
-            self.model_path, 
+            self.model_path,
+            sess_options=session_options,
             providers=['CPUExecutionProvider'] 
         )
         self.input_name = self.session.get_inputs()[0].name

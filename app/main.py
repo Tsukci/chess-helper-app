@@ -122,6 +122,13 @@ def excepthook(exctype, value, tb):
 
 def main():
     sys.excepthook = excepthook
+
+    # OpenCV 默认按核数(16)开线程池，滤波/霍夫变换在多帧循环里会把 CPU 拖满；限到 2 线程
+    try:
+        import cv2
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
     
     # 复制引擎文件到用户目录（如果不存在）
     _ensure_engine_files()

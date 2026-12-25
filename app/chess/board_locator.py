@@ -33,6 +33,7 @@ import threading
 import time
 import platform
 import logging
+import os
 import ctypes
 from app.tools.utils import app_cache_path
 from app.chess.context import context as global_context
@@ -1179,6 +1180,41 @@ class BoardLocator:
                 i = j + 1
             else:
                 i += 1
+        # 圆盘连通域质心是棋子中心的真值锚点：列投影/外框直线在装饰皮肤上会把
+        # 最左列整体右偏十余像素（左列棋子被裁成幻影/错一列），且逐帧抖动。
+        # 用连通域质心直接拟合 9 列，得到稳定且贴合的列中心。
+        _kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        _cream_c = cv2.morphologyEx(cream.astype(np.uint8), cv2.MORPH_CLOSE, _kernel)
+        _nlab, _labels, _stats, _cents = cv2.connectedComponentsWithStats(_cream_c, 8)
+        disc_xs = []
+        disc_ys = []
+        # 只保留棋子大小的近方形圆盘：UI 徽标/坐标数字/顶部横条的尺寸与棋子
+        # 明显不同，混入后会让等间距拟合锁到半间距伪解（列距读成一半）。
+        _lo = 0.055 * W
+        _hi = 0.12 * W
+        for _k in range(1, _nlab):
+            _area = int(_stats[_k, cv2.CC_STAT_AREA])
+            _bw = int(_stats[_k, cv2.CC_STAT_WIDTH])
+            _bh = int(_stats[_k, cv2.CC_STAT_HEIGHT])
+            if _area < 600 or _bw < _lo or _bh < _lo or _bw > _hi or _bh > _hi:
+                continue
+            if abs(_bw - _bh) > 0.6 * _bw:
+                continue
+            disc_xs.append(float(_cents[_k][0]))
+            disc_ys.append(float(_cents[_k][1]))
+        col_disc = None
+        if len(disc_xs) >= 6:
+            col_disc = self._fit_hough_positions(disc_xs, 9, W * 0.07, W * 0.14, tol=11)
+        # 圆盘行中心同理：用棋子圆盘 y 质心拟合 10 行。开局只有 6 行有子，
+        # 故放宽到匹配 6 行即可；配合经验带校验拒绝伪间距。
+        row_disc = None
+        if len(disc_ys) >= 6:
+            row_disc = self._fit_hough_positions(disc_ys, 10, H * 0.03, H * 0.09, tol=11, min_score=6)
+        if os.environ.get('DEBUG_GRID') and col_disc:
+            print(f"[DEBUG_GRID] disc_cols={[round(v,1) for v in disc_xs]} col_disc={[round(v,1) for v in col_disc[0]]} sx={col_disc[1]:.1f}")
+        if os.environ.get('DEBUG_GRID') and row_disc:
+            print(f"[DEBUG_GRID] disc_rows_fit={[round(v,1) for v in disc_ys]} row_disc={[round(v,1) for v in row_disc[0]]} sy={row_disc[1]:.1f}")
+
         cands = []
         gi = interior(groups_of(rowclean, 0.30 * int(rowclean.max())), 10)
         if gi:
@@ -1222,6 +1258,11 @@ class BoardLocator:
                     new_score = align_score(ry)
             else:
                 ry = cands[0]
+        if os.environ.get('DEBUG_GRID'):
+            for k, c in enumerate(cands):
+                cs, s = c
+                print(f"[DEBUG_GRID] cand {k} score={align_score(c)} sy={s:.1f} ys={[round(v,1) for v in cs]}")
+            print(f"[DEBUG_GRID] disc_rows={[round(d,1) for d in disc_rows]} chosen_score={new_score}")
         # 滞回：30s 内若旧标定的圆盘对齐度不低于新候选，沿用旧标定，
         # 避免逐帧仲裁抖动导致格点跳变、局面反复被判非法而卡死。
         if cached_long and disc_rows and cached_long.get('disc'):
@@ -1231,22 +1272,71 @@ class BoardLocator:
                 cached_long = None
         if cached_long and cached_long.get('score', 0) >= 2 and new_score < cached_long['score']:
             return cached_long['reg']
-        if ry and cx:
+        proj_ok = False
+        # 圆盘拟合行优先：投影行在装饰皮肤会锁到伪间距；圆盘 y 质心是行中心真值。
+        # 用列距做近方形校验，拒绝明显不符的行距。
+        if row_disc and col_disc:
+            if abs(row_disc[1] - col_disc[1]) > 0.30 * col_disc[1]:
+                row_disc = None
+        if row_disc:
+            ry = row_disc
+        if ry and (cx or col_disc):
             ys, sy = ry
-            xs, sx = cx
-            ys = [int(round(v)) for v in ys]
-            xs = [int(round(v)) for v in xs]
+            # 圆盘列拟合是棋子中心真值，优先于投影（装饰皮肤投影会把最左列右偏）。
+            if col_disc:
+                xs, sx = col_disc
+            else:
+                xs, sx = cx
+            span_x = xs[-1] - xs[0]
+            span_y = ys[-1] - ys[0]
+            # 棋盘须占窗口的合理比例；投影在装饰皮肤上会锁到更小的伪网格
+            # （宫殿内线/背景花纹），跨度明显偏小时判为无效，改走 Hough。
+            proj_ok = (0.70 * W <= span_x <= 0.98 * W
+                       and 0.35 * H <= span_y <= 0.80 * H)
+        if not proj_ok:
+            # 装饰皮肤下投影噪声大，改用 Hough 直线兜底：行由等间距拟合、
+            # 列由棋盘左右边框反推。
+            hough = self._detect_grid_hough(img)
+            if hough:
+                xs, sx, ys, sy = hough
+            else:
+                fx = fit(colprof, 9, W * 0.07, W * 0.16)
+                fy = fit(rowclean, 10, H * 0.035, H * 0.085)
+                if not fx or not fy:
+                    return None
+                xs, sx = fx
+                ys, sy = fy
+
+        # Empirical board band inside the JJ window (proven fallback anchor).
+        etop = 0.244 * H
+        ebot = (0.244 + 0.553) * H
+        sy_e = (ebot - etop) / 9.0
+        ys_e = [etop + k * sy_e for k in range(10)]
+
+        # Validate the detected row lattice: cells must stay near-square, and the
+        # first/last rank must land inside a generous band around the empirical
+        # board position. On some skins the line projection locks onto decorative
+        # rails and over/under-spreads, pushing a back rank outside the crop;
+        # such candidates are rejected in favor of the empirical anchor.
+        sy = max(0.85 * sx, min(1.15 * sx, sy))
+        band_ok = (
+            etop - 0.07 * H <= ys[0] <= etop + 0.07 * H
+            and ebot - 0.07 * H <= ys[-1] <= ebot + 0.07 * H
+        )
+        if band_ok:
+            ys = [ys[0] + k * sy for k in range(10)]
         else:
-            fx = fit(colprof, 9, W * 0.07, W * 0.16)
-            fy = fit(rowclean, 10, H * 0.035, H * 0.085)
-            if not fx or not fy:
-                return None
-            xs, sx = fx
-            ys, sy = fy
+            ys = ys_e
+            sy = sy_e
+        ys = [int(round(v)) for v in ys]
+        xs = [int(round(v)) for v in xs]
+
         left = int(round(xs[0] - 0.55 * sx)) + w['left']
-        top = int(round(ys[0] - 0.55 * sy)) + w['top']
-        width = int(round((xs[-1] - xs[0]) + 1.10 * sx))
-        height = int(round((ys[-1] - ys[0]) + 1.10 * sy))
+        top = int(round(ys[0] - 0.60 * sy)) + w['top']
+        width = int(round((xs[-1] - xs[0]) + 1.20 * sx))
+        height = int(round((ys[-1] - ys[0]) + 1.20 * sy))
+        if os.environ.get('DEBUG_GRID'):
+            print(f"[DEBUG_GRID] xs={xs} sx={sx:.1f} band_ok={band_ok} ys={ys} sy={sy:.1f} region=({left},{top},{width},{height})")
         reg = {'left': left, 'top': top, 'width': width, 'height': height}
         plat = self.context.get_platform(self.context.platform)
         plat.board_coords = {
@@ -1262,7 +1352,96 @@ class BoardLocator:
                             'reg': reg, 'score': new_score, 'disc': disc_rows}
         return reg
 
-        return dict(w)
+    def _detect_grid_hough(self, img):
+        """Hough-line fallback for decorated skins whose projections are noisy.
+
+        The board is a flat 9x10 grid of near-straight lines. Row lines are the
+        most reliable: fit 10 evenly spaced near-horizontal lines by spacing
+        search. Column lines are often split/occluded by pieces, so instead
+        derive the board's left/right border from the longest horizontal
+        segments (the top/bottom frame spans the full board width), then place
+        the 9 columns as left + sx*(k+0.5) with sx = (right-left)/9.
+
+        Returns (xs, sx, ys, sy) in window-local pixels, or None.
+        """
+        H, W = img.shape[:2]
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 60, 180)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=80,
+                                minLineLength=int(W * 0.25), maxLineGap=15)
+        if lines is None:
+            return None
+        hsegs = []  # (y_center, x1, x2)
+        for x1, y1, x2, y2 in lines[:, 0]:
+            ang = abs(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+            if ang < 8 or ang > 172:
+                hsegs.append(((y1 + y2) / 2.0, min(x1, x2), max(x1, x2)))
+        if len(hsegs) < 10:
+            return None
+
+        ycents = [s[0] for s in hsegs]
+        ry = self._fit_hough_positions(ycents, 10, H * 0.035, H * 0.085)
+        if not ry:
+            return None
+        ys, sy = ry
+
+        # Board vertical extent (top/bottom row lines) bounds the horizontal
+        # segments we trust for the left/right frame edges.
+        y0, y9 = ys[0], ys[-1]
+        band = [s for s in hsegs if y0 - sy <= s[0] <= y9 + sy]
+        if not band:
+            return None
+        max_len = max(s[2] - s[1] for s in band)
+        if max_len < W * 0.6:
+            return None
+        full = [s for s in band if (s[2] - s[1]) > 0.72 * max_len]
+        if not full:
+            return None
+        left = int(round(min(s[1] for s in full)))
+        right = int(round(max(s[2] for s in full)))
+        if right - left < W * 0.5:
+            return None
+        sx = (right - left) / 9.0
+        # Cells are roughly square; reject obviously wrong scale.
+        if not (0.75 * sy <= sx <= 1.30 * sy):
+            return None
+        xs = [left + sx * (k + 0.5) for k in range(9)]
+        return xs, sx, ys, sy
+
+    @staticmethod
+    def _fit_hough_positions(pos, n, lo, hi, tol=12, min_score=None):
+        """Fit n evenly spaced positions to a set of noisy line centers.
+
+        min_score defaults to n-1 (require all but one position matched). For
+        row lattices fitted from piece discs, only the ranks that hold pieces
+        are visible (6 rows in the opening), so pass a lower min_score there.
+        """
+        pos = sorted(round(p) for p in pos)
+        if len(pos) < n:
+            return None
+        # collapse near-duplicates
+        uniq = []
+        for p in pos:
+            if uniq and abs(p - uniq[-1]) <= 10:
+                uniq[-1] = (uniq[-1] + p) / 2.0
+            else:
+                uniq.append(p)
+        pos = uniq
+        best = None
+        for s in range(int(lo), int(hi) + 1):
+            span = (n - 1) * s
+            for p0 in pos:
+                if p0 + span > pos[-1]:
+                    break
+                score = sum(1 for k in range(n)
+                            if any(abs(p0 + k * s - q) <= tol for q in pos))
+                if best is None or score > best[0]:
+                    best = (score, s, p0)
+        need = (n - 1) if min_score is None else min_score
+        if best and best[0] >= need:
+            sc, s, p0 = best
+            return [p0 + k * s for k in range(n)], s
+        return None
 
     def handle_locating_board_tasks(self, message_type=None, data=None, moved_coords=None, fallback_coords=None):
         """
