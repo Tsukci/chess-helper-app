@@ -148,7 +148,12 @@ def wait_for_board_stable(snapshot, *, min_frames: int = STABLE_MIN_FRAMES,
 
 # ---- 非法局面风暴雨计数（跨帧共享；ChessProcess 每帧新建实例，不能放实例属性） ----
 _ILLEGAL_LOCK = threading.Lock()
-_ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0, "last_log": 0.0}
+_ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0, "last_log": 0.0,
+                  "last_seen": 0.0}
+# 两帧非法之间隔了这么久（中间全是丢帧/结算画面/新局加载），旧的「风暴起点」就不再作数。
+# 实局教训（2026-12-29 01:44）：结算屏的 MARKER_MISSING 丢帧期间 storm_start 残留，
+# 新开局第一帧残缺盘面一来就被当成「非法已持续 >3 秒」，误判结算白白卡掉 4 秒。
+ILLEGAL_STORM_GAP_SEC = 1.5
 
 # 连续截图模式（5.5 fps）下每帧都请求「重试截图」会让重试线程(0.6s/次)积压并反过来
 # 灌入更多帧，形成非法帧 → 重试 → 非法帧 的风暴死循环。这里把重试请求节流到低频。
@@ -170,7 +175,7 @@ def request_retry_capture(reason: str) -> bool:
 
 def reset_illegal_storm():
     with _ILLEGAL_LOCK:
-        _ILLEGAL_STATE.update(prev=None, same_since=0.0, storm_start=0.0)
+        _ILLEGAL_STATE.update(prev=None, same_since=0.0, storm_start=0.0, last_seen=0.0)
 
 
 def opponent_king_attacked(board, by_red: bool) -> bool:
@@ -546,6 +551,11 @@ class ChessProcess:
 
             arr = state.board_array
             with _ILLEGAL_LOCK:
+                last_seen = _ILLEGAL_STATE.get("last_seen", 0.0)
+                if last_seen and now - last_seen > ILLEGAL_STORM_GAP_SEC:
+                    # 中间隔了很久没有非法帧（丢帧/结算/新局过渡）：这是一场新的非法，不是连续风暴
+                    _ILLEGAL_STATE.update(prev=None, same_since=0.0, storm_start=0.0)
+                _ILLEGAL_STATE["last_seen"] = now
                 prev = _ILLEGAL_STATE["prev"]
                 same_as_prev = prev is not None and arr is not None and prev == arr
                 if arr is None:

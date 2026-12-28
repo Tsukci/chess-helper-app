@@ -380,6 +380,49 @@ class TestIllegalStormBecomesSettlement(unittest.TestCase):
         self.assertIn(MessageType.NON_GAME_SCREEN, types)
         self.assertIn(MessageType.MOVE_TEXT, types)
 
+    def _state_and_proc(self):
+        board = [list(r) for r in [".........", "...AKAB..", "..c.B...N", "P.....P.P",
+                                   ".........", "pC..n....", "....c....", "....a....",
+                                   ".........", "........."]]
+        checker = _FakeChecker()
+        checker.consecutive_drops = 0
+        checker.in_settlement_screen = False
+        checker.is_red = False
+        proc = ChessProcess.__new__(ChessProcess)
+        proc.checker = checker
+        proc.recognizer = None
+        proc.history = SimpleNamespace(clear=lambda: None, get_moves_str=lambda: "")
+        proc.context = SimpleNamespace(base_fen=None, discard_before_timestamp=0.0)
+        status = SimpleNamespace(
+            message="棋子P在位置(3,3)不合法",
+            is_illegal_board=True, is_illegal_change=False,
+            is_history_mismatch=False, is_multi_step=False, step_info={},
+        )
+        return proc, checker, SimpleNamespace(board_array=board, board_status=status)
+
+    def test_stale_storm_from_previous_screen_does_not_settle_fresh_frames(self):
+        """结算屏丢帧 30 s 后新开局第一帧残缺盘面：旧 storm_start 不能直接触发结算误判。"""
+        proc, checker, state = self._state_and_proc()
+        now = time.time()
+        with processor_mod._ILLEGAL_LOCK:
+            processor_mod._ILLEGAL_STATE.update(
+                prev=None, same_since=0.0, storm_start=now - 60.0,
+                last_log=0.0, last_seen=now - 30.0,
+            )
+        for _ in range(3):
+            proc._handle_illegal_board(state)
+        self.assertFalse(checker.in_settlement_screen)
+        self.assertNotIn(MessageType.NON_GAME_SCREEN, [m.type for m in self.published])
+
+        # 之后若非法帧真的连续持续 >3 秒（同一候选稳定），仍应正常锁存为结算
+        with processor_mod._ILLEGAL_LOCK:
+            processor_mod._ILLEGAL_STATE["storm_start"] = time.time() - 5.0
+            processor_mod._ILLEGAL_STATE["same_since"] = time.time() - 5.0
+            processor_mod._ILLEGAL_STATE["last_seen"] = time.time()
+        proc._handle_illegal_board(state)
+        self.assertTrue(checker.in_settlement_screen)
+        self.assertIn(MessageType.NON_GAME_SCREEN, [m.type for m in self.published])
+
 
 if __name__ == "__main__":
     unittest.main()
