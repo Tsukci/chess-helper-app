@@ -518,41 +518,53 @@ class ChessProcess:
         self.checker.last_fen_str = fen_str
         self.checker.last_board_array_for_engine = state.board_array
         
-        # 3. 准备参数
-        # [Engine Correction] 
-        # 必须严格区分"当前画面FEN"(用于验证)和"引擎起始FEN"(用于计算)
-        # 如果提供了历史 moves，引擎必须从 Anchor (Startpos 或 BaseFEN) 开始计算，绝对不能从当前FEN开始加Moves
-        verify_fen = fen_str if fen_str else (self.context.base_fen if self.context.base_fen else "startpos")
-        
-        engine_fen = None
-        use_startpos = False
-        
-        if moves:
-            # 模式A: 连续模式 (有历史) -> 忽略传入的当前FEN，强制从Anchor开始
-            engine_fen = self.context.base_fen
-            use_startpos = (engine_fen is None)
-        else:
-            # 模式B: 静态模式 (无历史/强制重置) -> 使用传入的当前FEN作为起点
-            engine_fen = fen_str if fen_str else self.context.base_fen
-            use_startpos = (engine_fen is None)
-
         # 局面不连续时（强制同步、历史重置等），必须发送 newgame 命令
         is_newgame = is_newgame_override or state.board_status.is_new_game
         is_red = self.checker.is_red
         # 本次分析对应的局面快照：自动走子靠它校验「点击时局面是否仍是推荐时的局面」
         analysis_board = [row[:] for row in state.board_array] if state.board_array else None
 
+        # 3. 准备参数
+        # 引擎只拿「当前局面」的完整裸 FEN：engine._position 固定忽略 moves
+        # （Pikafish 遇到非法历史着法会直接退出，2026-12-28 起只发裸局面）。
+        # 若这里还按旧逻辑送 anchor（base_fen）+ 历史 moves，引擎每步都在分析锚点/开局局面，
+        # 走一步后推荐着法在真实棋盘上全部非法 → 自动走子失效、对局超时（2026-12-29 实局复现）。
+        verify_fen = fen_str if fen_str else (self.context.base_fen if self.context.base_fen else "startpos")
+
+        current_fen = (fen_str or "").strip()
+        if (not current_fen or current_fen == "startpos") and analysis_board:
+            try:
+                current_fen = (utils.convert_array_to_fen(analysis_board, is_red)[0] or "").strip()
+            except Exception:
+                current_fen = ""
+        if not current_fen:
+            bf = getattr(self.context, "base_fen", None)
+            current_fen = str(bf).strip() if bf else ""
+
+        if current_fen and current_fen != "startpos" and not self._fen_plausible(current_fen):
+            # 识别错误可能产出不合法 FEN（缺将帅/兵在底线/子数超限/白脸将），
+            # 送给引擎会导致崩溃或 (none)；这里先校验，不合法就静默跳过本轮分析
+            logger.debug(f"跳过引擎分析: FEN 不合法 {current_fen}")
+            return BoardAnalysisState()
+
+        engine_fen = None
+        use_startpos = False
+        if current_fen and current_fen != "startpos":
+            engine_fen = current_fen
+        else:
+            # 初始局面：送完整开局 FEN（get_bestmove 会按 is_red 追加行棋方 w/b）；
+            # 不能只发 "position startpos"，否则轮到黑方行棋时引擎仍按红方算。
+            try:
+                engine_fen = utils.convert_array_to_fen(self.checker.START_RED, True)[0]
+            except Exception:
+                engine_fen = None
+            use_startpos = engine_fen is None
+
         # [DEBUG] 追踪关键状态
         logger.debug(f"Analysis Context: IsNewGame={is_newgame}, IsRed={is_red}")
         logger.debug(f"  EngineFEN: {engine_fen if engine_fen else 'startpos'}")
         logger.debug(f"  VerifyFEN: {verify_fen}")
         logger.debug(f"  Moves: {moves}")
-
-        # 识别错误可能产出不合法 FEN（缺将帅/兵在底线/子数超限/白脸将），
-        # 送给引擎会导致崩溃或 (none)；这里先校验，不合法就静默跳过本轮分析
-        if engine_fen and not self._fen_plausible(engine_fen):
-            logger.debug(f"跳过引擎分析: FEN 不合法 {engine_fen}")
-            return BoardAnalysisState()
         
         # 4. 定义后台任务
         self._analysis_seq += 1
@@ -574,14 +586,14 @@ class ChessProcess:
                 watchdog_timer.start()
                 
                 try:
-                    # 执行阻塞式分析
+                    # 执行阻塞式分析（引擎只吃当前局面的裸 FEN，不再传历史 moves）
                     move, fen, pvs = self.engine.get_bestmove(
                         engine_fen,
                         is_red,
                         callback, 
                         use_startpos=use_startpos,
                         is_newgame=is_newgame, 
-                        moves=moves,
+                        moves=None,
                         multipv=1,
                         abort_check=is_stale,
                     )

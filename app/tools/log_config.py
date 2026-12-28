@@ -14,6 +14,7 @@ ENABLED_MODULES = [
     "app.chess.checker",
     "app.chess.processor",
     "app.chess.engine",
+    "app.chess.auto_player",
     # "app.chess.recognizer",
 ]
 
