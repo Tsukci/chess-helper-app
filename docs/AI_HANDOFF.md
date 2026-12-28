@@ -411,7 +411,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-28 本地优化提交（**尚未推送到 GitHub**）
 
-- 内容：`app/main.py`、`app/chess/context.py`、`app/chess/engine.py`、`app/chess/processor.py`、`app/chess/recognizer.py`、`app/chess/screenshot.py`、`app/ui/main_window.py`、`app/tools/utils.py`、`app/json/game_config.json`（引擎默认 movetime 8000）、`requirements-windows.txt`（numpy 2.2.6）、新增 `app/tools/single_instance.py`、`tests/`、`.github/workflows/ci.yml`、更新 `docs/AI_HANDOFF.md` / `docs/CONFIG.md` / `README.md`。
+- 本地提交：`38fe09c` `feat: startup instrumentation, single-instance lock, runtime config overlay, perf hotpaths, engine budget helpers, tests and CI`（`main` 领先 `origin/main` 1 个提交，工作区干净）。
+- 内容：`app/main.py`、`app/chess/context.py`、`app/chess/engine.py`、`app/chess/processor.py`、`app/chess/recognizer.py`、`app/chess/screenshot.py`、`app/ui/main_window.py`、`app/tools/utils.py`、`app/json/game_config.json`（引擎默认 movetime 8000）、`requirements-windows.txt`（numpy 2.2.6）、`.gitignore` 注释、新增 `app/tools/single_instance.py`、`tests/`、`.github/workflows/ci.yml`、更新 `docs/AI_HANDOFF.md` / `docs/CONFIG.md` / `README.md`。
 - 验证：`python -m py_compile` 全部通过；`python -m unittest discover -s tests -t . -v` 38 项通过；重定向冒烟启动成功（`[startup] 主窗口已显示: 1997 ms`，无 Traceback，随后按进程名停止）。
 - 推送时仍用 12-26 记录的 SOCKS5 单命令代理方式；推完请把本节改为已推送并补 commit SHA/结果。
 
