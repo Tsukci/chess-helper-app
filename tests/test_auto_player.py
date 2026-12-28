@@ -56,11 +56,12 @@ class FakeClicker:
 
 
 class FakeApi:
-    def __init__(self, blocked=False, background=False, activate_ok=True):
+    def __init__(self, blocked=False, background=False, activate_ok=True, activate_fail_times=0):
         self.available = True
         self.blocked = blocked            # 点击点被别的窗口挡住
         self.background = background      # 游戏窗口不在前台
         self.activate_ok = activate_ok
+        self.activate_fail_times = activate_fail_times  # 前 N 次置前尝试失败（模拟瞬时弹窗抢焦点）
         self.activated = []
         self.title = "JJ象棋"
 
@@ -75,6 +76,8 @@ class FakeApi:
 
     def activate_window(self, hwnd):
         self.activated.append(hwnd)
+        if len(self.activated) <= self.activate_fail_times:
+            return False
         if self.activate_ok:
             self.blocked = False
             self.background = False
@@ -142,9 +145,10 @@ class AutoPlayerTests(unittest.TestCase):
     def _make_player(self, *, state, clicker=None, api=None, enabled=True, active=True, notify=None, rng=None):
         board_coords = make_coords()
         notify_calls = []
+        active_check = active if callable(active) else (lambda: active)
         player = AutoPlayer(
             enabled=enabled,
-            active_check=lambda: active,
+            active_check=active_check,
             board_provider=lambda: state["board"],
             region_provider=lambda: REGION,
             board_coords_provider=lambda: board_coords,
@@ -168,6 +172,8 @@ class AutoPlayerTests(unittest.TestCase):
         player.VERIFY_TIMEOUT_SEC = 0.08
         player.VERIFY_INTERVAL_SEC = 0.01
         player.ACTIVATE_WAIT_SEC = 0.0
+        player.VISIBLE_RETRY_TIMEOUT_SEC = 0.0
+        player.VISIBLE_RETRY_INTERVAL_SEC = 0.0
         self.addCleanup(player.shutdown)
         return player, notify_calls
 
@@ -247,6 +253,59 @@ class AutoPlayerTests(unittest.TestCase):
         self.assertEqual(api.activated, [1234])
         self.assertEqual(len(clicker.clicks), 2)
         self.assertEqual(notify_calls, [])
+
+    def test_blocked_window_retries_until_unblocked(self):
+        """瞬时被抢焦点（如外部弹窗）：前两次置前失败，第三次成功 → 正常点击，不误报失败。"""
+        state = {"board": make_board()}
+
+        def on_click(count, _pos):
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        api = FakeApi(blocked=True, activate_ok=True, activate_fail_times=2)
+        player, notify_calls = self._make_player(state=state, clicker=clicker, api=api)
+        player.VISIBLE_RETRY_TIMEOUT_SEC = 1.0
+        player.VISIBLE_RETRY_INTERVAL_SEC = 0.01
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 2)
+        self.assertEqual(api.activated, [1234, 1234, 1234])
+        self.assertFalse(any("遮挡" in m or "不可用" in m for m in notify_calls), notify_calls)
+
+    def test_persistent_occlusion_gives_up_after_retry_budget_without_clicking(self):
+        """持续被遮挡：多次重试后仍失败 → 绝不点击，并提示窗口不可用。"""
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        api = FakeApi(blocked=True, activate_ok=False)
+        player, notify_calls = self._make_player(state=state, clicker=clicker, api=api)
+        player.VISIBLE_RETRY_TIMEOUT_SEC = 0.12
+        player.VISIBLE_RETRY_INTERVAL_SEC = 0.01
+        started = time.monotonic()
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        elapsed = time.monotonic() - started
+        self.assertEqual(clicker.clicks, [])
+        self.assertGreaterEqual(len(api.activated), 3)
+        self.assertGreaterEqual(elapsed, 0.10)
+        self.assertTrue(any("游戏窗口不可用" in m for m in notify_calls), notify_calls)
+
+    def test_retry_wait_aborts_when_disabled(self):
+        """重试等待期间自动走子被关闭 → 立刻停止重试且不点击。"""
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        api = FakeApi(background=True, activate_ok=False)
+        active = {"on": True}
+        player, _ = self._make_player(state=state, clicker=clicker, api=api, active=lambda: active["on"])
+        player.VISIBLE_RETRY_TIMEOUT_SEC = 3.0
+        player.VISIBLE_RETRY_INTERVAL_SEC = 0.05
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        time.sleep(0.12)
+        active["on"] = False
+        time.sleep(0.15)
+        self.assertTrue(player.wait_idle(1.0))
+        self.assertEqual(clicker.clicks, [])
+        self.assertLessEqual(len(api.activated), 4)
 
     def test_activation_allows_click(self):
         state = {"board": make_board()}

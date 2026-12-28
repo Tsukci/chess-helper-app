@@ -173,6 +173,85 @@ def reset_illegal_storm():
         _ILLEGAL_STATE.update(prev=None, same_since=0.0, storm_start=0.0)
 
 
+def opponent_king_attacked(board, by_red: bool) -> bool:
+    """棋盘上 ``by_red`` 一方是否正攻击对方将/帅（即下一步可以直接吃将）。
+
+    正常对局里「行棋方可以吃对方将帅」不可能出现（对手刚走完不可能把将留给人吃），
+    一旦识别出这种盘面说明识别残缺/错位或画面被遮挡。Pikafish 遇到这种 FEN 会打印
+    "CRITICAL ERROR: Unsupported position. King can be captured." 后直接退出（exit 1），
+    因此必须在送引擎之前拦掉（2026-12-29 实局：残缺盘面把引擎打崩，陷入重启风暴）。
+    """
+    if not board or len(board) != 10:
+        return False
+    target = 'k' if by_red else 'K'
+    kr = kc = None
+    for i, row in enumerate(board):
+        for j, ch in enumerate(row):
+            if ch == target:
+                kr, kc = i, j
+                break
+        if kr is not None:
+            break
+    if kr is None:
+        return False
+
+    rook = 'R' if by_red else 'r'
+    cannon = 'C' if by_red else 'c'
+    knight = 'N' if by_red else 'n'
+    pawn = 'P' if by_red else 'p'
+    king = 'K' if by_red else 'k'
+
+    # 车 / 炮 / 将帅照面：沿四条直线向外扫（第 1 个子是车或同列将帅 → 攻击；第 2 个子是炮 → 攻击）
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        r, c = kr + dr, kc + dc
+        seen = 0
+        while 0 <= r < 10 and 0 <= c < 9:
+            ch = board[r][c]
+            if ch != '-':
+                if seen == 0:
+                    if ch == rook:
+                        return True
+                    if ch == king and dc == 0:
+                        return True
+                elif seen == 1:
+                    if ch == cannon:
+                        return True
+                seen += 1
+                if seen >= 2:
+                    break
+            r += dr
+            c += dc
+
+    # 马（考虑蹩马腿：马腿在紧邻「马」的那一格——沿移动方向的第一步；
+    # 对 (±2,±1) 马腿在 (±1, dc)，对 (±1,±2) 马腿在 (dr, ±1)）
+    for dr, dc, lr, lc in ((-2, -1, -1, -1), (-2, 1, -1, 1), (2, -1, 1, -1), (2, 1, 1, 1),
+                           (-1, -2, -1, -1), (1, -2, 1, -1), (-1, 2, -1, 1), (1, 2, 1, 1)):
+        r, c = kr + dr, kc + dc
+        if 0 <= r < 10 and 0 <= c < 9 and board[r][c] == knight:
+            lrr, lcc = kr + lr, kc + lc
+            if 0 <= lrr < 10 and 0 <= lcc < 9 and board[lrr][lcc] == '-':
+                return True
+
+    # 兵/卒：正前方；过河后可以横吃
+    if by_red:
+        if kr + 1 < 10 and board[kr + 1][kc] == pawn:
+            return True
+        if kr <= 4:
+            for dc in (-1, 1):
+                c = kc + dc
+                if 0 <= c < 9 and board[kr][c] == pawn:
+                    return True
+    else:
+        if kr - 1 >= 0 and board[kr - 1][kc] == pawn:
+            return True
+        if kr >= 5:
+            for dc in (-1, 1):
+                c = kc + dc
+                if 0 <= c < 9 and board[kr][c] == pawn:
+                    return True
+    return False
+
+
 @dataclass
 class BoardAnalysisState:
     board_array: Optional[list] = None
@@ -231,10 +310,12 @@ class ChessProcess:
                 reset_stability()
                 return BoardAnalysisState(timestamp=capture_time, is_settlement_screen=True)
             if was_settlement and board is not None:
-                # board reappeared after settlement: re-anchor to the live window
+                # 结算退出后重新锚定：必须放到后台线程（自动定位耗时数秒～二十多秒，
+                # 同步执行会占住识别锁并冻结整条流水线，实局因此耗光对局时间判负）；
+                # JJ 已有锁存标定时直接跳过。
                 try:
-                    from app.chess.board_locator import BoardLocator
-                    BoardLocator().handle_locating_board_tasks()
+                    from app.chess.board_locator import schedule_board_relocate
+                    schedule_board_relocate("settlement_exit")
                 except Exception as e:
                     logger.debug(f"re-locate after settlement failed: {e}")
             
@@ -483,9 +564,15 @@ class ChessProcess:
             #   * 一直来回跳变不稳定：放宽到 > 6 帧（或 > 12 帧强制兜底），避免永久卡死。
             threshold = 2 if (drops > 2 and same_as_prev) else 6
             stable_enough = (not same_as_prev) or same_seconds >= FORCE_SYNC_STABLE_SEC or drops > 12
+            # 非「非法局面」类的非法变化（多步变化/历史不一致等）本可强制同步，但若盘面本身
+            # 不可能成立（非行棋方可吃将等，说明识别残缺/错位或画面被遮挡），同样禁止强制同步；
+            # 否则会把残缺盘面当真实局面送去分析，引擎拒绝后退出并陷入重启风暴（2026-12-29 实局）。
+            board_impossible = (not status.is_illegal_board) and not self._board_plausible_for_side(state.board_array)
             if drops > threshold and stable_enough:
-                # 非法局面（棋子数量/位置非法）不能强制同步
-                if status.is_illegal_board:
+                # 非法局面（棋子数量/位置非法）或不成立的盘面不能强制同步
+                if status.is_illegal_board or board_impossible:
+                    if board_impossible:
+                        message = f"{message}（盘面不成立: 行棋方可直接吃将，疑似识别残缺/遮挡）"
                     with _ILLEGAL_LOCK:
                         start = _ILLEGAL_STATE["storm_start"]
                         if not start:
@@ -623,7 +710,7 @@ class ChessProcess:
         )
 
     @staticmethod
-    def _fen_plausible(fen):
+    def _fen_plausible(fen, side_red=None):
         rows = fen.split()[0].split('/')
         if len(rows) != 10:
             return False
@@ -664,7 +751,24 @@ class ChessProcess:
             lo, hi = sorted((rk[0], bk[0]))
             if all(board[i][rk[1]] == '-' for i in range(lo + 1, hi)):
                 return False
+        # 已知行棋方时再查：行棋方不能直接吃到对方将帅（否则是非法盘面，引擎会退出）
+        if side_red is not None and opponent_king_attacked(board, bool(side_red)):
+            return False
         return True
+
+    def _board_plausible_for_side(self, board_array) -> bool:
+        """强制同步前的底线校验：盘面必须像真实棋局（将帅各一，且行棋方不能直接吃对方将帅）。"""
+        try:
+            if not board_array or len(board_array) != 10:
+                return False
+            board = [list(r) for r in board_array]
+            k = sum(r.count('k') for r in board)
+            K = sum(r.count('K') for r in board)
+            if k != 1 or K != 1:
+                return False
+            return not opponent_king_attacked(board, bool(self.checker.is_red))
+        except Exception:
+            return False
 
     def _get_engine_move(self, fen_str, moves, state, callback, is_newgame_override=False, forced_sync=False) -> BoardAnalysisState:
         # 获取引擎着法 (异步多线程版)
@@ -705,8 +809,8 @@ class ChessProcess:
             bf = getattr(self.context, "base_fen", None)
             current_fen = str(bf).strip() if bf else ""
 
-        if current_fen and current_fen != "startpos" and not self._fen_plausible(current_fen):
-            # 识别错误可能产出不合法 FEN（缺将帅/兵在底线/子数超限/白脸将），
+        if current_fen and current_fen != "startpos" and not self._fen_plausible(current_fen, side_red=is_red):
+            # 识别错误可能产出不合法 FEN（缺将帅/兵在底线/子数超限/白脸将/非行棋方可吃将），
             # 送给引擎会导致崩溃或 (none)；这里先校验，不合法就静默跳过本轮分析
             logger.debug(f"跳过引擎分析: FEN 不合法 {current_fen}")
             return BoardAnalysisState()
@@ -974,10 +1078,10 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
                         if settle_start is None:
                             settle_start = now
                         elif now - settle_start > 20.0:
-                            logger.warning("空盘/结算持续超过20秒，重新锚定棋盘区域")
+                            logger.warning("空盘/结算持续超过20秒，后台重新锚定棋盘区域")
                             try:
-                                from app.chess.board_locator import BoardLocator
-                                BoardLocator().handle_locating_board_tasks()
+                                from app.chess.board_locator import schedule_board_relocate
+                                schedule_board_relocate("empty_20s")
                             except Exception as e:
                                 logger.debug(f"re-locate failed: {e}")
                             settle_start = now

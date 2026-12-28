@@ -48,6 +48,139 @@ def _int_region(region):
         return region
     return {k: int(round(float(v))) for k, v in region.items()}
 
+
+# ---- JJ 棋盘标定锁存（2026-12-29 实局修复） ----
+# 实局教训：连续截图每 3 秒重跑 _detect_jj_grid 自标定；残局棋子稀少时格线检测会漂移
+# （708x765 → 712x765@top+10 → 728x854@top-40），导致棋盘整体错位、将帅漏读、非法风暴。
+# 现在首次得到「几何合理」的标定后锁存：同一窗口尺寸下只按窗口位移平移换算、不再重检；
+# 窗口尺寸变化（缩放）才解锁重新标定。
+_GRID_CALIBRATION = {"win": None, "reg": None, "pending_win": None, "pending_reg": None}
+
+
+def reset_grid_calibration():
+    """清空棋盘标定锁存（测试 / 手动重定位用）。"""
+    _GRID_CALIBRATION.update(win=None, reg=None, pending_win=None, pending_reg=None)
+
+
+def _note_grid_detection(w, reg):
+    """记录一次新鲜自检结果；与上一次一致（同窗平移对齐后偏差 ≤6px）才锁存标定。
+
+    单次检测可能出自过场/开局动画帧（实局 01:20 曾锁到 1704,439,739,765 的漂移值），
+    所以要求连续两次不同时刻的自检互相印证，避免一次坏检测把整局锁死。
+    返回 True 表示本次之后已锁存。
+    """
+    cal = _GRID_CALIBRATION
+    try:
+        pw, pr = cal.get("pending_win"), cal.get("pending_reg")
+        if pw and pr and (pw["width"], pw["height"]) == (w["width"], w["height"]):
+            dx = w["left"] - pw["left"]; dy = w["top"] - pw["top"]
+            shifted = {"left": pr["left"] + dx, "top": pr["top"] + dy,
+                       "width": pr["width"], "height": pr["height"]}
+            if _regions_close(shifted, reg, tol=6.0):
+                _lock_calibration(w, reg)
+                cal["pending_win"] = None
+                cal["pending_reg"] = None
+                return True
+        cal["pending_win"] = {k: int(w[k]) for k in ("left", "top", "width", "height")}
+        cal["pending_reg"] = {k: int(reg[k]) for k in ("left", "top", "width", "height")}
+    except Exception:
+        pass
+    return False
+
+
+def _region_plausible(reg, w):
+    """JJ 棋盘区域几何合理性：纵横比（约 765/708≈1.08）与窗口内相对位置/占比。"""
+    try:
+        if not reg or not w or w.get("width", 0) <= 0 or w.get("height", 0) <= 0:
+            return False
+        width = float(reg["width"]); height = float(reg["height"])
+        if width <= 0 or height <= 0:
+            return False
+        ar = height / width
+        if not (1.02 <= ar <= 1.16):
+            return False
+        fx = (reg["left"] - w["left"]) / float(w["width"])
+        fy = (reg["top"] - w["top"]) / float(w["height"])
+        fw = width / float(w["width"])
+        fh = height / float(w["height"])
+        return (-0.02 <= fx <= 0.12 and 0.15 <= fy <= 0.35
+                and 0.80 <= fw <= 1.02 and 0.45 <= fh <= 0.66)
+    except Exception:
+        return False
+
+
+def _calibrated_region_for(w):
+    """已有标定在当前窗口上的区域（窗口尺寸一致时按位移平移）；无则 None。"""
+    cal = _GRID_CALIBRATION
+    cw, cr = cal.get("win"), cal.get("reg")
+    if not cw or not cr or not w:
+        return None
+    try:
+        if (cw["width"], cw["height"]) != (w["width"], w["height"]):
+            return None
+        dx = w["left"] - cw["left"]; dy = w["top"] - cw["top"]
+        return {"left": cr["left"] + dx, "top": cr["top"] + dy,
+                "width": cr["width"], "height": cr["height"]}
+    except Exception:
+        return None
+
+
+def _lock_calibration(w, reg):
+    """锁存一次通过合理性校验的棋盘标定（记录当时的窗口边界与棋盘区域）。"""
+    try:
+        _GRID_CALIBRATION["win"] = {k: int(w[k]) for k in ("left", "top", "width", "height")}
+        _GRID_CALIBRATION["reg"] = {k: int(reg[k]) for k in ("left", "top", "width", "height")}
+    except Exception:
+        pass
+
+
+def _regions_close(a, b, tol=10.0):
+    try:
+        return (abs(a["left"] - b["left"]) <= tol and abs(a["top"] - b["top"]) <= tol
+                and abs(a["width"] - b["width"]) <= tol and abs(a["height"] - b["height"]) <= tol)
+    except Exception:
+        return False
+
+
+# ---- 后台重定位（禁止在识别线程里同步跑自动定位） ----
+# 自动定位（霍夫圆检测，2x 放大图）一次要数秒～二十多秒，期间占住 GIL/识别锁；
+# 2026-12-29 实局：结算画面退出后同步重定位，整条流水线冻结 22 秒、日志全停，
+# 新开的对局直接超时判负。这里统一改为后台线程执行并做并发/频率保护。
+_RELOCATE_LOCK = threading.Lock()
+_RELOCATE_STATE = {"running": False, "last_start": 0.0}
+
+
+def schedule_board_relocate(reason: str = "", min_interval: float = 8.0) -> bool:
+    """在后台线程重定位棋盘；已有可信标定（JJ）时直接跳过，避免无谓的霍夫检测。"""
+    now = time.time()
+    with _RELOCATE_LOCK:
+        if _RELOCATE_STATE["running"] or now - _RELOCATE_STATE["last_start"] < min_interval:
+            return False
+        _RELOCATE_STATE["running"] = True
+        _RELOCATE_STATE["last_start"] = now
+
+    def _worker():
+        try:
+            locator = BoardLocator()
+            # JJ 已有锁存标定 → 区域可直接换算，无需再跑慢速自动定位
+            if getattr(locator.context, "platform", None) == "JJ":
+                try:
+                    info_w = (locator.find_game_window("JJ") or {}).get("region")
+                except Exception:
+                    info_w = None
+                if info_w and _calibrated_region_for(info_w) is not None:
+                    return
+            locator.handle_locating_board_tasks()
+        except Exception as e:
+            print(f"[relocate] 后台重定位失败({reason}): {e}", flush=True)
+        finally:
+            with _RELOCATE_LOCK:
+                _RELOCATE_STATE["running"] = False
+
+    threading.Thread(target=_worker, name="board-relocate", daemon=True).start()
+    return True
+
+
 # 跨平台窗口检测
 WIN32GUI_AVAILABLE = False
 _win32gui_module = None
@@ -871,9 +1004,31 @@ class BoardLocator:
             print(f"使用手动坐标: ({x}, {y}, {width}, {height})")
         else:
             # 自动定位模式：检测棋盘位置
-            board_pos = self._locate_board_from_combs()
-            x, y, width, height = board_pos
-            print(f"自动检测到棋盘坐标: ({x}, {y}, {width}, {height})")
+            # JJ 已有可信标定（窗口尺寸一致）时直接复用，跳过慢速霍夫圆检测
+            locked = None
+            info_w = None
+            if self.context.platform == 'JJ':
+                try:
+                    info_w = (self.find_game_window(self.context.platform) or {}).get('region')
+                except Exception:
+                    info_w = None
+                if info_w:
+                    locked = _calibrated_region_for(info_w)
+            if locked is not None:
+                x, y, width, height = locked['left'], locked['top'], locked['width'], locked['height']
+                print(f"复用已锁存的棋盘标定: ({x}, {y}, {width}, {height})")
+            else:
+                board_pos = self._locate_board_from_combs()
+                x, y, width, height = board_pos
+                print(f"自动检测到棋盘坐标: ({x}, {y}, {width}, {height})")
+                if self.context.platform == 'JJ' and info_w:
+                    # 残局/结算屏棋子稀少时，基于兵卒/将帅组合的自动定位会漂移（实局出现过
+                    # 728x854）；几何不合理的结果一律拒绝，可信结果需两次一致才锁存。
+                    cand = {'left': int(round(x)), 'top': int(round(y)),
+                            'width': int(round(width)), 'height': int(round(height))}
+                    if not _region_plausible(cand, info_w):
+                        raise LocationError(f"自动定位结果几何不合理: {cand}")
+                    _note_grid_detection(info_w, cand)
         
         # 棋盘区域（坐标统一转 int，供 mss 截图与配置保存）
         board_region = {
@@ -1035,8 +1190,13 @@ class BoardLocator:
 
         # 皮肤/窗口尺寸变化会使历史比例失效：优先用实时格线检测自标定。
         if self.context.platform == 'JJ':
+            # 已有锁存标定且窗口尺寸未变：直接沿用（只随窗口位移平移），不再重跑格线检测
+            locked = _calibrated_region_for(w)
+            if locked is not None:
+                return locked
             detected = self._detect_jj_grid(w)
             if detected:
+                # 新鲜检测结果会在 _detect_jj_grid 内登记，连续两次一致后自动锁存
                 return detected
 
         if self.board_fractions and self.base_window_bounds:
@@ -1338,6 +1498,16 @@ class BoardLocator:
         if os.environ.get('DEBUG_GRID'):
             print(f"[DEBUG_GRID] xs={xs} sx={sx:.1f} band_ok={band_ok} ys={ys} sy={sy:.1f} region=({left},{top},{width},{height})")
         reg = {'left': left, 'top': top, 'width': width, 'height': height}
+        # 几何不合理（如结算屏缩小棋盘 561x854、残局漂移 728x854）直接拒绝，不覆盖既有标定
+        if not _region_plausible(reg, w):
+            if os.environ.get('DEBUG_GRID'):
+                print(f"[DEBUG_GRID] reject implausible region=({left},{top},{width},{height})")
+            return None
+        cal = _calibrated_region_for(w)
+        if cal is not None and not _regions_close(cal, reg):
+            if os.environ.get('DEBUG_GRID'):
+                print(f"[DEBUG_GRID] reject drifted region=({left},{top},{width},{height}) vs cal={cal}")
+            return None
         plat = self.context.get_platform(self.context.platform)
         plat.board_coords = {
             'x': [int(round((c - (left - w['left'])) / width * 800)) for c in xs],
@@ -1350,6 +1520,8 @@ class BoardLocator:
         self.base_window_bounds = dict(w)
         self._grid_cache = {'t': now, 'w': (w['left'], w['top'], w['width'], w['height']),
                             'reg': reg, 'score': new_score, 'disc': disc_rows}
+        # 新鲜成功的自检：连续两次一致才锁存标定（单次过场帧结果不会锁死整局）
+        _note_grid_detection(w, reg)
         return reg
 
     def _detect_grid_hough(self, img):

@@ -327,6 +327,8 @@ class AutoPlayer:
     BOARD_CHANGE_CONFIRM_SEC = 0.35  # 等待期间局面持续不一致多久才判定失效
     MAX_ATTEMPTS = 2                 # 点击后棋盘没变化时最多再试一次
     ACTIVATE_WAIT_SEC = 0.25         # 把游戏窗口提到前台后的等待
+    VISIBLE_RETRY_TIMEOUT_SEC = 2.6  # 被外部弹窗抢焦点/遮挡时，持续尝试置前的总时长
+    VISIBLE_RETRY_INTERVAL_SEC = 0.35  # 两次置前尝试之间的间隔
 
     def __init__(
         self,
@@ -621,7 +623,13 @@ class AutoPlayer:
         return None
 
     def _ensure_target_visible(self, points) -> bool:
-        """两个点击点都必须落在游戏窗口上；被遮挡时尝试把游戏窗口提到前台。"""
+        """两个点击点都必须落在游戏窗口上；被遮挡/被抢焦点时在限定时间内反复尝试置前。
+
+        外部程序（如常驻的远程工具弹窗）可能瞬时抢走前台或盖住棋盘一两秒，
+        单次置前失败并不代表棋盘真的不可用：在 ``VISIBLE_RETRY_TIMEOUT_SEC`` 内
+        每隔 ``VISIBLE_RETRY_INTERVAL_SEC`` 重试一次。只有校验真正通过才返回
+        True；返回 False 时调用方必须放弃本次点击，绝不向被遮挡的位置点击。
+        """
         api = self._api
         if api is None or not getattr(api, "available", False):
             return True
@@ -631,23 +639,55 @@ class AutoPlayer:
         reason = self._block_reason(points)
         if reason is None:
             return True
-        logger.info(f"自动走子: 窗口校验未通过（{reason}），尝试把游戏窗口提到前台")
         try:
-            for hwnd in api.find_windows(titles):
-                if api.activate_window(hwnd):
-                    break
-        except Exception as e:
-            logger.debug(f"自动走子: 激活游戏窗口异常: {e}")
-        self._sleep(self.ACTIVATE_WAIT_SEC)
-        reason = self._block_reason(points)
-        if reason is None:
-            logger.info("自动走子: 已把游戏窗口提到前台")
-            return True
+            budget = max(0.0, float(getattr(self, "VISIBLE_RETRY_TIMEOUT_SEC", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            budget = 0.0
+        try:
+            interval = max(0.0, float(getattr(self, "VISIBLE_RETRY_INTERVAL_SEC", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            interval = 0.0
+        deadline = time.monotonic() + budget
+        attempt = 0
+        logged_first = False
+        while True:
+            attempt += 1
+            if not self._is_active():
+                logger.info(f"自动走子: 窗口校验未通过（{reason}），自动走子已关闭/不活跃，放弃置前")
+                return False
+            if not logged_first:
+                logger.info(f"自动走子: 窗口校验未通过（{reason}），尝试把游戏窗口提到前台")
+                logged_first = True
+            try:
+                for hwnd in api.find_windows(titles):
+                    if api.activate_window(hwnd):
+                        break
+            except Exception as e:
+                logger.debug(f"自动走子: 激活游戏窗口异常: {e}")
+            self._sleep(self.ACTIVATE_WAIT_SEC)
+            try:
+                reason = self._block_reason(points)
+            except Exception as e:
+                logger.debug(f"自动走子: 窗口校验异常: {e}")
+                reason = "窗口校验异常"
+            if reason is None:
+                if attempt == 1:
+                    logger.info("自动走子: 已把游戏窗口提到前台")
+                else:
+                    logger.info(f"自动走子: 已把游戏窗口提到前台（重试 {attempt} 次后恢复）")
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pause = interval if interval > 0 else 0.05
+            self._sleep(min(pause, remaining))
         try:
             fg_after = api.foreground_title()
         except Exception:
             fg_after = "?"
-        logger.warning(f"自动走子: 仍无法把游戏窗口置前（{reason}，置前后前台={fg_after!r}）")
+        logger.warning(
+            f"自动走子: 仍无法把游戏窗口置前（{reason}，置前后前台={fg_after!r}，已尝试 {attempt} 次）"
+        )
         return False
 
     def _handle_job(self, job: dict):

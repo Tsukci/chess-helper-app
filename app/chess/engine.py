@@ -167,6 +167,10 @@ class ChessEngine:
         # 自愈用计数：本进程是否成功启动过引擎 / 连续完整失败次数
         self._ever_started = False
         self._consecutive_start_failures = 0
+        # 被 Pikafish 以 "CRITICAL ERROR: ... Unsupported position" 拒绝的局面（如白脸将/
+        # 非行棋方可吃将等非法 FEN）。引擎遇到这种局面会直接退出(exit code 1)，
+        # 若每次识别到同一垃圾局面都重发就会陷入「启动→崩溃→重启」死循环。
+        self._rejected_fens = set()
         
     @staticmethod
     def _resolve_engine_path(p: str) -> str:
@@ -389,6 +393,25 @@ class ChessEngine:
             logger.debug(f"请求自动重启失败: {e}")
             return False
 
+    @staticmethod
+    def _is_unsupported_position_error(lines) -> bool:
+        """引擎输出里是否包含「局面非法/不受支持」的致命错误（Pikafish 会随即退出）。"""
+        for ln in lines or []:
+            s = str(ln)
+            if "CRITICAL ERROR" in s or "Unsupported position" in s:
+                return True
+        return False
+
+    def _remember_rejected_fen(self, fen_string: str):
+        if not fen_string:
+            return
+        try:
+            if len(self._rejected_fens) >= 128:
+                self._rejected_fens.clear()
+            self._rejected_fens.add(fen_string)
+        except Exception:
+            pass
+
     def _ensure_alive(self) -> bool:
         """引擎进程意外退出时自动重启，避免后续分析全部空等超时"""
         if self.process is not None and self.process.poll() is None and not self._eof_event.is_set():
@@ -572,6 +595,9 @@ class ChessEngine:
             fen_string = ''
             if fen:
                 fen_string = fen + ' ' + ('w' if side else 'b')
+            if fen_string and fen_string in self._rejected_fens:
+                logger.warning(f"跳过已知被引擎拒绝的非法局面: {fen_string}")
+                return '', fen_string, []
             if movetime_ms is not None:
                 try:
                     ms = int(movetime_ms)
@@ -593,6 +619,16 @@ class ChessEngine:
             self._position(fen_string, use_startpos=use_startpos, moves=None)
             lines, best_move, pvs = self._go(param, value)
 
+            # 引擎输出 "CRITICAL ERROR: ... Unsupported position"（例如非行棋方可以吃将）
+            # 后会直接退出；这种局面重试多少次都会崩，记住它并直接放弃，避免启动风暴。
+            if self._is_unsupported_position_error(lines):
+                self._remember_rejected_fen(fen_string)
+                logger.warning(
+                    f"引擎拒绝该局面（非法/不受支持，如非行棋方可吃将），跳过分析: {fen_string}"
+                )
+                self._ensure_alive()
+                return '', fen_string, []
+
             # 引擎在分析中意外退出（极端局面/内部错误等）：重启后重试一次
             engine_died = self._eof_event.is_set() or self.process is None or self.process.poll() is not None
             if engine_died and not best_move:
@@ -602,6 +638,11 @@ class ChessEngine:
                         self.new_game()
                     self._position(fen_string, use_startpos=use_startpos, moves=None)
                     lines, best_move, pvs = self._go(param, value)
+                    if self._is_unsupported_position_error(lines):
+                        self._remember_rejected_fen(fen_string)
+                        logger.warning(f"引擎重试后仍拒绝该局面，跳过分析: {fen_string}")
+                        self._ensure_alive()
+                        return '', fen_string, []
 
             # 恢复 MultiPV 为 1 (以免影响后续正常思考)
             if multipv > 1:
@@ -660,6 +701,8 @@ class ChessEngine:
             fen_string = ''
             if fen:
                 fen_string = fen + ' ' + ('w' if side else 'b')
+            if fen_string and fen_string in self._rejected_fens:
+                return {}
             self._send_command('stop')
             try:
                 self._send_command(f'setoption name MultiPV value {max(2, int(multipv))}')
@@ -671,10 +714,16 @@ class ChessEngine:
                 )
                 if not lines:
                     return {}
+                if self._is_unsupported_position_error(lines):
+                    # 非法局面（如非行棋方可吃将）：Pikafish 直接退出，记住该局面避免反复崩
+                    self._remember_rejected_fen(fen_string)
+                    logger.warning(f"引擎难度探测: 局面被引擎拒绝（非法/不受支持）: {fen_string}")
+                    return {}
                 return parse_multipv_scores(lines, multipv)
             finally:
-                # 探测用 MultiPV，用完立刻恢复，免得影响正式分析
-                self._send_command('setoption name MultiPV value 1')
+                # 探测用 MultiPV，用完立刻恢复，免得影响正式分析（进程已退出就不必写管道）
+                if self.process is not None and self.process.poll() is None:
+                    self._send_command('setoption name MultiPV value 1')
         except Exception as e:
             logger.debug(f"引擎难度探测失败: {e}")
             return {}
