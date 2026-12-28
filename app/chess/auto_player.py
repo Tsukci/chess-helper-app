@@ -1,0 +1,599 @@
+"""自动走子：把引擎推荐着法自动点击到游戏棋盘上。
+
+坐标链路与识别完全对称（见 ``recognizer.map_grid_centers`` 与
+``board_display.update_arrow``）::
+
+    引擎着法（如 h2e2） --move_to_cells--> 棋盘数组坐标 (row, col)
+    (row, col)        --cell_to_screen--> 物理屏幕像素（region + board_coords 线性映射）
+
+安全约束（宁可漏点，不可错点）：
+  * 默认关闭；只有用户显式开启「自动走子」且助手处于运行状态时才动作；
+  * 只响应主推荐着法（``auto_execute=False`` 的变招消息会被忽略）；
+  * 真正点击前再次确认「当前识别局面 == 推荐时局面」，否则判为过期并放弃；
+  * 校验起点棋子属于我方、目标点不是己方棋子；
+  * 校验两个点击点都落在游戏窗口上（被遮挡时先尝试把游戏窗口提到前台，
+    仍不行则放弃）；
+  * 点击后等待识别局面变化；若没变化可重试一次（重试前同样重新校验局面）。
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Callable, Optional, Sequence, Tuple
+
+from app.tools.log_config import get_logger
+
+logger = get_logger(__name__)
+
+BOARD_CANVAS_W = 800.0
+BOARD_CANVAS_H = 900.0
+
+
+def move_to_cells(move: str, is_red: bool) -> Optional[Tuple[int, int, int, int]]:
+    """引擎着法字符串 → 棋盘数组坐标 ``(from_row, from_col, to_row, to_col)``。
+
+    与 ``BoardCanvas.update_arrow`` 使用同一套翻面规则：
+    - 红方在下（``is_red=True``）：列不变、行 = 9 - 路数；
+    - 黑方在下（``is_red=False``）：行不变、列 = 8 - 列。
+    """
+    if not isinstance(move, str) or len(move) != 4:
+        return None
+    try:
+        sc = ord(move[0].lower()) - ord("a")
+        sr = int(move[1])
+        ec = ord(move[2].lower()) - ord("a")
+        er = int(move[3])
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= sc <= 8 and 0 <= ec <= 8 and 0 <= sr <= 9 and 0 <= er <= 9):
+        return None
+    if is_red:
+        return (9 - sr, sc, 9 - er, ec)
+    return (sr, 8 - sc, er, 8 - ec)
+
+
+def cell_to_screen(row: int, col: int, region: dict, board_coords: dict):
+    """棋盘格坐标 → 物理屏幕像素（格点中心）。
+
+    ``region`` 是物理像素的棋盘截图区域（left/top/width/height），
+    ``board_coords`` 是 800x900 画布上的格点坐标（x 9 个、y 10 个），
+    映射公式与 ``recognizer.map_grid_centers`` 一致。
+    """
+    if not region:
+        return None
+    try:
+        left = float(region["left"])
+        top = float(region["top"])
+        width = float(region["width"])
+        height = float(region["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    xs = list((board_coords or {}).get("x") or [])
+    ys = list((board_coords or {}).get("y") or [])
+    if not (0 <= row < len(ys) and 0 <= col < len(xs)):
+        return None
+    x = left + float(xs[col]) / BOARD_CANVAS_W * width
+    y = top + float(ys[row]) / BOARD_CANVAS_H * height
+    return int(round(x)), int(round(y))
+
+
+def board_signature(board) -> Optional[Tuple[str, ...]]:
+    """把 10x9 棋盘数组转成可比较/可哈希的签名；无效返回 None。"""
+    if not board:
+        return None
+    try:
+        sig = tuple("".join(str(c) for c in row) for row in board)
+    except TypeError:
+        return None
+    if len(sig) != 10 or any(len(row) != 9 for row in sig):
+        return None
+    return sig
+
+
+def boards_equal(a, b) -> bool:
+    if a is None or b is None:
+        return False
+    sig_a = board_signature(a)
+    return sig_a is not None and sig_a == board_signature(b)
+
+
+def validate_move_on_board(move: str, is_red: bool, board):
+    """校验推荐着法在当前局面上是否合理，返回 ``(cells, error)``。"""
+    cells = move_to_cells(move, is_red)
+    if cells is None:
+        return None, f"着法格式无效: {move!r}"
+    if board is None:
+        return None, "没有棋盘局面"
+    fr, fc, tr, tc = cells
+    try:
+        src = board[fr][fc]
+        dst = board[tr][tc]
+    except (IndexError, TypeError):
+        return None, "棋盘坐标越界"
+    if src in (None, "", "-"):
+        return None, f"起点 ({fr},{fc}) 没有棋子"
+    if bool(str(src).isupper()) != bool(is_red):
+        return None, f"起点棋子 {src} 不属于我方"
+    if dst not in (None, "", "-") and bool(str(dst).isupper()) == bool(str(src).isupper()):
+        return None, f"目标点 ({tr},{tc}) 是己方棋子 {dst}"
+    return cells, ""
+
+
+class WindowsInputAPI:
+    """Windows 窗口查询 / 前台切换（纯 ctypes，非 Windows 自动降级为不可用）。"""
+
+    def __init__(self):
+        self.available = False
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            self._ctypes = ctypes
+            self._wintypes = wintypes
+            u = ctypes.windll.user32
+            self._u = u
+            u.WindowFromPoint.argtypes = [wintypes.POINT]
+            u.WindowFromPoint.restype = wintypes.HWND
+            u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u.GetAncestor.restype = wintypes.HWND
+            u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            u.GetWindowTextLengthW.restype = ctypes.c_int
+            u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.GetWindowTextW.restype = ctypes.c_int
+            u.IsWindowVisible.argtypes = [wintypes.HWND]
+            u.IsWindowVisible.restype = wintypes.BOOL
+            u.IsIconic.argtypes = [wintypes.HWND]
+            u.IsIconic.restype = wintypes.BOOL
+            u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.ShowWindow.restype = wintypes.BOOL
+            u.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u.SetForegroundWindow.restype = wintypes.BOOL
+            u.GetForegroundWindow.restype = wintypes.HWND
+            u.BringWindowToTop.argtypes = [wintypes.HWND]
+            u.BringWindowToTop.restype = wintypes.BOOL
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+            u.AttachThreadInput.restype = wintypes.BOOL
+            ctypes.windll.kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            self._enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            u.EnumWindows.argtypes = [self._enum_proc, wintypes.LPARAM]
+            u.EnumWindows.restype = wintypes.BOOL
+            self.available = True
+        except Exception as e:  # pragma: no cover - 仅异常环境
+            logger.warning(f"Windows 窗口 API 不可用: {e}")
+            self.available = False
+
+    def _title(self, hwnd) -> str:
+        n = self._u.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return ""
+        buf = self._ctypes.create_unicode_buffer(n + 1)
+        self._u.GetWindowTextW(hwnd, buf, n + 1)
+        return buf.value
+
+    def root_window_at(self, x, y) -> int:
+        if not self.available:
+            return 0
+        hwnd = self._u.WindowFromPoint(self._wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return 0
+        root = self._u.GetAncestor(hwnd, 2)  # GA_ROOT
+        return int(root or hwnd)
+
+    def window_title_at(self, x, y) -> str:
+        return self._title(self.root_window_at(x, y)).strip()
+
+    def find_windows(self, titles: Sequence[str]):
+        if not self.available:
+            return []
+        wanted = {str(t).strip().lower() for t in titles if t}
+        if not wanted:
+            return []
+        out = []
+
+        def _cb(hwnd, _lparam):
+            try:
+                if self._u.IsWindowVisible(hwnd) and self._title(hwnd).strip().lower() in wanted:
+                    out.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        try:
+            self._u.EnumWindows(self._enum_proc(_cb), 0)
+        except Exception:
+            return []
+        return out
+
+    def foreground_title(self) -> str:
+        if not self.available:
+            return ""
+        try:
+            return self._title(self._u.GetForegroundWindow()).strip()
+        except Exception:
+            return ""
+
+    def activate_window(self, hwnd) -> bool:
+        """把游戏窗口提到前台（最小化先还原）；返回是否成功设置前台。"""
+        if not self.available or not hwnd:
+            return False
+        try:
+            if self._u.IsIconic(hwnd):
+                self._u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            else:
+                self._u.ShowWindow(hwnd, 5)  # SW_SHOW
+            self._u.SetForegroundWindow(hwnd)
+            if int(self._u.GetForegroundWindow() or 0) == int(hwnd):
+                return True
+            # 前台锁定时（用户刚点过助手窗口等）借前台线程输入队列再试一次
+            fg = int(self._u.GetForegroundWindow() or 0)
+            if fg:
+                fg_tid = self._u.GetWindowThreadProcessId(fg, None)
+                cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+                self._u.AttachThreadInput(cur_tid, fg_tid, True)
+                try:
+                    self._u.BringWindowToTop(hwnd)
+                    self._u.SetForegroundWindow(hwnd)
+                finally:
+                    self._u.AttachThreadInput(cur_tid, fg_tid, False)
+            return int(self._u.GetForegroundWindow() or 0) == int(hwnd)
+        except Exception:
+            return False
+
+
+class PynputClicker:
+    """真实鼠标点击（pynput 已是项目依赖）。坐标为物理像素（进程 DPI 感知）。"""
+
+    def __init__(self):
+        from pynput.mouse import Button, Controller
+
+        self._controller = Controller()
+        self._button = Button.left
+
+    def get_position(self):
+        try:
+            return tuple(int(v) for v in self._controller.position)
+        except Exception:
+            return None
+
+    def move_to(self, x, y):
+        self._controller.position = (int(x), int(y))
+
+    def press(self):
+        self._controller.press(self._button)
+
+    def release(self):
+        self._controller.release(self._button)
+
+
+class AutoPlayer:
+    """在后台线程里执行「校验 → 点击起点、终点 → 等待棋盘变化」。"""
+
+    CLICK_DELAY_SEC = 0.25       # 推荐出来先稍等，确保局面/画面稳定
+    MOVE_SETTLE_SEC = 0.06       # 鼠标移到目标点后停留
+    CLICK_HOLD_SEC = 0.04        # 按下到抬起
+    BETWEEN_CLICKS_SEC = 0.12    # 起点与终点两次点击间隔
+    RESTORE_DELAY_SEC = 0.25     # 点完后等游戏接收，再把光标移回原位
+    VERIFY_TIMEOUT_SEC = 3.0     # 等待识别到棋盘变化的最长时间
+    VERIFY_INTERVAL_SEC = 0.1
+    MAX_ATTEMPTS = 2             # 点击后棋盘没变化时最多再试一次
+    ACTIVATE_WAIT_SEC = 0.25     # 把游戏窗口提到前台后的等待
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        active_check: Optional[Callable[[], bool]] = None,
+        board_provider: Optional[Callable[[], object]] = None,
+        region_provider: Optional[Callable[[], Optional[dict]]] = None,
+        board_coords_provider: Optional[Callable[[], dict]] = None,
+        game_titles_provider: Optional[Callable[[], Sequence[str]]] = None,
+        clicker_factory: Optional[Callable[[], object]] = None,
+        input_api=None,
+        notify: Optional[Callable[[str], None]] = None,
+    ):
+        self._enabled = bool(enabled)
+        self._active_check = active_check or (lambda: True)
+        self._board_provider = board_provider or (lambda: None)
+        self._region_provider = region_provider or (lambda: None)
+        self._board_coords_provider = board_coords_provider or (lambda: {})
+        self._game_titles_provider = game_titles_provider or (lambda: [])
+        self._clicker_factory = clicker_factory or PynputClicker
+        self._api = input_api if input_api is not None else WindowsInputAPI()
+        self._notify = notify
+
+        self._clicker = None
+        self._cv = threading.Condition()
+        self._pending = None
+        self._busy = False
+        self._shutdown = False
+        self._last_sig = None
+        self._worker = threading.Thread(target=self._run, name="auto-player", daemon=True)
+        self._worker.start()
+
+    # ---------- 对外接口 ----------
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, enabled: bool):
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self.cancel_pending()
+        logger.info(f"自动走子: {'开启' if self._enabled else '关闭'}")
+
+    def cancel_pending(self):
+        with self._cv:
+            self._pending = None
+            self._cv.notify_all()
+
+    def submit(self, move: str, is_red: bool, board, auto_execute: bool = True) -> bool:
+        """主推荐消息到达时调用（线程安全）。返回是否受理。"""
+        if not auto_execute or not self._enabled or not self._is_active():
+            return False
+        cells, err = validate_move_on_board(move, is_red, board)
+        if err:
+            logger.warning(f"自动走子忽略推荐: {err} (move={move}, is_red={is_red})")
+            return False
+        sig = (board_signature(board), move, bool(is_red))
+        if sig == self._last_sig:
+            return False
+        with self._cv:
+            if self._pending is not None and self._pending.get("signature") == sig:
+                return False
+            self._pending = {
+                "move": move,
+                "is_red": bool(is_red),
+                "board": [row[:] for row in board],
+                "signature": sig,
+                "cells": cells,
+            }
+            self._cv.notify_all()
+        return True
+
+    def wait_idle(self, timeout: float = 3.0) -> bool:
+        """等待当前任务处理完（主要给测试/诊断用）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._cv:
+                if self._pending is None and not self._busy:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def shutdown(self):
+        with self._cv:
+            self._shutdown = True
+            self._pending = None
+            self._cv.notify_all()
+        try:
+            if self._worker.is_alive() and threading.current_thread() is not self._worker:
+                self._worker.join(timeout=1.5)
+        except Exception:
+            pass
+
+    # ---------- 内部实现 ----------
+
+    def _is_active(self) -> bool:
+        if not self._enabled:
+            return False
+        try:
+            return bool(self._active_check())
+        except Exception:
+            return False
+
+    def _sleep(self, seconds: float):
+        if seconds and seconds > 0:
+            time.sleep(seconds)
+
+    def _emit(self, text: str):
+        logger.info(text)
+        print(text, flush=True)
+        if self._notify is not None:
+            try:
+                self._notify(text)
+            except Exception:
+                pass
+
+    def _fail(self, text: str, ui_text: str = ""):
+        """写日志并用简短文案通知界面（界面顶部大字号放不下长句）。"""
+        logger.info(text)
+        print(text, flush=True)
+        if self._notify is not None:
+            try:
+                self._notify(ui_text or text)
+            except Exception:
+                pass
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while self._pending is None and not self._shutdown:
+                    self._cv.wait(0.5)
+                if self._shutdown:
+                    return
+                job = self._pending
+                self._pending = None
+                self._busy = True
+            try:
+                self._handle_job(job)
+            except Exception as e:  # 后台线程不能因单次异常退出
+                logger.error(f"自动走子异常: {e}")
+                self._fail(f"自动走子异常: {e}")
+            finally:
+                with self._cv:
+                    self._busy = False
+
+    def _safe_board(self):
+        try:
+            board = self._board_provider()
+        except Exception:
+            return None
+        if board is None:
+            return None
+        try:
+            return [row[:] for row in board]
+        except Exception:
+            return None
+
+    def _safe_region(self):
+        try:
+            return self._region_provider()
+        except Exception:
+            return None
+
+    def _safe_board_coords(self):
+        try:
+            return self._board_coords_provider() or {}
+        except Exception:
+            return {}
+
+    def _game_titles(self):
+        try:
+            return [str(t) for t in (self._game_titles_provider() or []) if t]
+        except Exception:
+            return []
+
+    def _get_clicker(self):
+        if self._clicker is None:
+            try:
+                self._clicker = self._clicker_factory()
+            except Exception as e:
+                logger.error(f"无法创建鼠标控制器: {e}")
+                return None
+        return self._clicker
+
+    def _ensure_target_visible(self, points) -> bool:
+        """两个点击点都必须落在游戏窗口上；被遮挡时尝试把游戏窗口提到前台。"""
+        api = self._api
+        if api is None or not getattr(api, "available", False):
+            return True
+        titles = self._game_titles()
+        if not titles:
+            return True
+        wanted = {t.strip().lower() for t in titles}
+
+        def blocked() -> bool:
+            # 1) 游戏窗口必须在前台：否则第一次点击可能只起到激活窗口的作用
+            fg_getter = getattr(api, "foreground_title", None)
+            if callable(fg_getter):
+                try:
+                    if str(fg_getter()).strip().lower() not in wanted:
+                        return True
+                except Exception:
+                    return True
+            # 2) 两个点击点最上层窗口必须都是游戏窗口（不能被助手窗口等挡住）
+            for x, y in points:
+                try:
+                    title = str(api.window_title_at(int(x), int(y))).strip().lower()
+                except Exception:
+                    return True
+                if title not in wanted:
+                    return True
+            return False
+
+        if not blocked():
+            return True
+        try:
+            for hwnd in api.find_windows(titles):
+                if api.activate_window(hwnd):
+                    break
+        except Exception:
+            pass
+        self._sleep(self.ACTIVATE_WAIT_SEC)
+        return not blocked()
+
+    def _handle_job(self, job: dict):
+        move = job["move"]
+        board = job["board"]
+        if not self._is_active():
+            return
+        self._sleep(self.CLICK_DELAY_SEC)
+
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            if not self._is_active():
+                return
+            # 1) 局面校验：推荐之后局面变了（手动走子/对手继续/识别抖动）→ 过期放弃
+            current = self._safe_board()
+            if current is not None and not boards_equal(current, board):
+                logger.info(f"自动走子放弃: 推荐 {move} 已过期（局面已变化）")
+                return
+            # 2) 坐标校验
+            region = self._safe_region()
+            coords = self._safe_board_coords()
+            xs = list(coords.get("x") or [])
+            ys = list(coords.get("y") or [])
+            if not region or len(xs) < 9 or len(ys) < 10:
+                self._fail("自动走子无法定位棋盘区域，已跳过", "自动走子: 无法定位棋盘")
+                return
+            fr, fc, tr, tc = job["cells"]
+            src = cell_to_screen(fr, fc, region, coords)
+            dst = cell_to_screen(tr, tc, region, coords)
+            if src is None or dst is None:
+                self._fail("自动走子坐标换算失败，已跳过", "自动走子: 坐标换算失败")
+                return
+            # 3) 窗口校验
+            if not self._ensure_target_visible((src, dst)):
+                self._fail("自动走子跳过：棋盘被遮挡或游戏窗口无法置于前台", "自动走子: 游戏窗口不可用")
+                return
+            clicker = self._get_clicker()
+            if clicker is None:
+                self._fail("自动走子不可用：无法创建鼠标控制器", "自动走子: 鼠标控制器不可用")
+                return
+
+            original = None
+            try:
+                original = clicker.get_position()
+            except Exception:
+                original = None
+            try:
+                self._click(clicker, src)
+                self._sleep(self.BETWEEN_CLICKS_SEC)
+                self._click(clicker, dst)
+                self._sleep(self.RESTORE_DELAY_SEC)
+                if original is not None:
+                    try:
+                        clicker.move_to(*original)
+                    except Exception:
+                        pass
+                changed = self._wait_for_board_change(board)
+            except Exception as e:
+                logger.warning(f"自动走子点击失败: {e}")
+                changed = False
+            finally:
+                if original is not None:
+                    try:
+                        clicker.move_to(*original)
+                    except Exception:
+                        pass
+
+            if changed:
+                self._last_sig = job["signature"]
+                logger.info(f"自动走子: {move} 已点击执行（第 {attempt} 次尝试）")
+                return
+            logger.info(f"自动走子: 点击 {move} 后棋盘未变化（第 {attempt} 次尝试）")
+
+        self._fail(f"自动走子未生效：点击 {move} 后棋盘没有变化，请检查游戏窗口状态", "自动走子未生效,请检查窗口")
+
+    def _click(self, clicker, point):
+        clicker.move_to(int(point[0]), int(point[1]))
+        self._sleep(self.MOVE_SETTLE_SEC)
+        clicker.press()
+        self._sleep(self.CLICK_HOLD_SEC)
+        clicker.release()
+
+    def _wait_for_board_change(self, old_board) -> bool:
+        deadline = time.monotonic() + self.VERIFY_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            if not self._is_active():
+                return False
+            current = self._safe_board()
+            if current is not None and not boards_equal(current, old_board):
+                return True
+            self._sleep(self.VERIFY_INTERVAL_SEC)
+        return False

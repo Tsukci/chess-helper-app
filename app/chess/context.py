@@ -138,7 +138,6 @@ class ChessContext:
     _engine_params: Dict[str, str] = field(default_factory=dict)
     _engine_params_lock: Lock = field(default_factory=Lock)
     _platforms: Dict[str, Platform] = field(default_factory=dict)
-    _analysis_mode: str = field(default="timer")  
     engine: Optional[object] = None  # 当前引擎实例
     _engine_lock: Lock = field(default_factory=Lock)  # 引擎访问锁
     checker: Optional[object] = None  # 局面检查器
@@ -155,6 +154,7 @@ class ChessContext:
     _theme: str = "light"  # 当前主题
     _side_lock: str = "auto"  # 己方颜色锁定: auto / red / black
     _auto_restart_minutes: float = 30.0  # 定时清理重启间隔（分钟，<=0 关闭）
+    _auto_play: bool = False  # 自动走子（自动点击棋盘）开关
     
     
     def __post_init__(self):
@@ -252,10 +252,6 @@ class ChessContext:
                 self.platform = 'TT'
             logger.info(f"当前平台设置为: {self.platform}")
 
-            # 设置分析模式
-            self._analysis_mode = config.get('analysis_mode', 'timer')
-            logger.info(f"分析模式设置为: {self._analysis_mode}")
-
             # 读取棋盘底图索引（直接设置私有字段，避免加载时触发保存）
             self._board_index = config.get('board_index', 0)
             logger.info(f"棋盘皮肤索引设置为: {self._board_index}")
@@ -274,6 +270,9 @@ class ChessContext:
                 self._auto_restart_minutes = float(config.get('auto_restart_minutes', 30))
             except (TypeError, ValueError):
                 self._auto_restart_minutes = 30.0
+
+            # 自动走子开关（默认关闭）
+            self._auto_play = bool(config.get('auto_play', False))
 
             # 预加载当前平台的模型（若该平台已加载过则直接复用）
             _ = self.piece_recognizer
@@ -298,7 +297,6 @@ class ChessContext:
             with self._engine_params_lock:
                 self._engine_params = dict(DEFAULT_ENGINE_PARAMS)
             self.platform = "TT"
-            self._analysis_mode = "timer"
 
             # 预加载默认平台的模型
             _ = self.piece_recognizer
@@ -319,8 +317,7 @@ class ChessContext:
             }
             # 添加其他配置
             config['platform'] = self.platform
-            config['analysis_mode'] = self._analysis_mode
-    
+
             # 保存棋盘底图索引
             config['board_index'] = self.board_index
             # 保存主题
@@ -329,6 +326,8 @@ class ChessContext:
             config['side_lock'] = self._side_lock
             # 保存定时清理重启间隔
             config['auto_restart_minutes'] = self._auto_restart_minutes
+            # 保存自动走子开关
+            config['auto_play'] = self._auto_play
             
             # 获取引擎参数的副本
             with self._engine_params_lock:
@@ -397,36 +396,16 @@ class ChessContext:
         return self._platforms[self.platform].piece_recognizer
     
     @property
-    def analysis_mode(self) -> str:
-        return self._analysis_mode
+    def auto_play(self) -> bool:
+        """自动走子（自动点击棋盘）是否开启"""
+        return self._auto_play
 
-    @analysis_mode.setter
-    def analysis_mode(self, mode: str):
-        self._analysis_mode = mode
-        self.save_config()  # 保存配置
-    
+    @auto_play.setter
+    def auto_play(self, value: bool) -> None:
+        """设置自动走子开关并持久化"""
+        self._auto_play = bool(value)
+        self.save_config()
 
-    
-    def get_log_info(self) -> dict:
-        """获取日志系统信息"""
-        try:
-            from app.tools.log_viewer import LogViewer
-            viewer = LogViewer()
-            log_files = viewer.get_log_files()
-            
-            if log_files:
-                latest_log = log_files[0]
-                stats = viewer.get_log_stats(latest_log)
-                return {
-                    "log_files_count": len(log_files),
-                    "latest_log": os.path.basename(latest_log),
-                    "latest_log_stats": stats
-                }
-            else:
-                return {"log_files_count": 0, "latest_log": None, "latest_log_stats": None}
-        except Exception as e:
-            logger.error(f"获取日志信息失败: {e}")
-            return {"error": str(e)}
     
     @property
     def board_index(self) -> int:

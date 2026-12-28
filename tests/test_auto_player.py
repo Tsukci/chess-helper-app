@@ -1,0 +1,278 @@
+"""自动走子（自动点击棋盘）的纯逻辑与流程测试（离线，不真正移动鼠标）。"""
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.chess.auto_player import (
+    AutoPlayer,
+    boards_equal,
+    cell_to_screen,
+    move_to_cells,
+    validate_move_on_board,
+)
+
+# 棋盘数组坐标下的简单局面：红炮在 (7,7)，其余为空
+def make_board(with_cannon=True):
+    board = [["-"] * 9 for _ in range(10)]
+    if with_cannon:
+        board[7][7] = "C"
+    return board
+
+
+def make_coords():
+    return {
+        "x": [40 + i * 90 for i in range(9)],
+        "y": [50 + j * 90 for j in range(10)],
+    }
+
+
+REGION = {"left": 100, "top": 200, "width": 400, "height": 450}
+
+
+class FakeClicker:
+    def __init__(self, on_click=None, start_pos=(10, 20)):
+        self._pos = start_pos
+        self.moves = []
+        self.clicks = []
+        self.on_click = on_click
+
+    def get_position(self):
+        return self._pos
+
+    def move_to(self, x, y):
+        self._pos = (int(x), int(y))
+        self.moves.append(self._pos)
+
+    def press(self):
+        pass
+
+    def release(self):
+        self.clicks.append(self._pos)
+        if self.on_click is not None:
+            self.on_click(len(self.clicks), self._pos)
+
+
+class FakeApi:
+    def __init__(self, blocked=False, background=False, activate_ok=True):
+        self.available = True
+        self.blocked = blocked            # 点击点被别的窗口挡住
+        self.background = background      # 游戏窗口不在前台
+        self.activate_ok = activate_ok
+        self.activated = []
+        self.title = "JJ象棋"
+
+    def window_title_at(self, x, y):
+        return "别的窗口" if self.blocked else self.title
+
+    def foreground_title(self):
+        return "别的窗口" if self.background else self.title
+
+    def find_windows(self, titles):
+        return [1234]
+
+    def activate_window(self, hwnd):
+        self.activated.append(hwnd)
+        if self.activate_ok:
+            self.blocked = False
+            self.background = False
+        return self.activate_ok
+
+
+class MoveCellsTests(unittest.TestCase):
+    def test_red_move(self):
+        # h2 -> (row 9-2=7, col 7)；e2 -> (row 7, col 4)
+        self.assertEqual(move_to_cells("h2e2", True), (7, 7, 7, 4))
+
+    def test_black_move(self):
+        # a0 -> (row 0, col 8-0=8)；a1 -> (row 1, col 8)
+        self.assertEqual(move_to_cells("a0a1", False), (0, 8, 1, 8))
+
+    def test_invalid_moves(self):
+        for bad in ("", "h2e", "z2e2", "a0aX", "h2e2x", None, 123):
+            self.assertIsNone(move_to_cells(bad, True), bad)
+
+
+class CellToScreenTests(unittest.TestCase):
+    def test_mapping_matches_canvas_ratio(self):
+        x, y = cell_to_screen(7, 7, REGION, make_coords())
+        self.assertEqual(x, int(round(100 + 670 / 800 * 400)))
+        self.assertEqual(y, int(round(200 + 680 / 900 * 450)))
+
+    def test_out_of_range_or_bad_inputs(self):
+        self.assertIsNone(cell_to_screen(10, 0, REGION, make_coords()))
+        self.assertIsNone(cell_to_screen(0, 9, REGION, make_coords()))
+        self.assertIsNone(cell_to_screen(0, 0, None, make_coords()))
+        self.assertIsNone(cell_to_screen(0, 0, {"left": 0}, make_coords()))
+
+
+class ValidateMoveTests(unittest.TestCase):
+    def test_valid_move(self):
+        cells, err = validate_move_on_board("h2e2", True, make_board())
+        self.assertEqual(cells, (7, 7, 7, 4))
+        self.assertEqual(err, "")
+
+    def test_empty_source(self):
+        _, err = validate_move_on_board("b2e2", True, make_board())
+        self.assertIn("没有棋子", err)
+
+    def test_wrong_side_piece(self):
+        board = make_board(with_cannon=False)
+        board[7][7] = "c"  # 黑炮
+        _, err = validate_move_on_board("h2e2", True, board)
+        self.assertIn("不属于我方", err)
+
+    def test_own_piece_on_target(self):
+        board = make_board()
+        board[7][4] = "P"
+        _, err = validate_move_on_board("h2e2", True, board)
+        self.assertIn("己方棋子", err)
+
+    def test_boards_equal(self):
+        self.assertTrue(boards_equal(make_board(), make_board()))
+        board2 = make_board()
+        board2[0][0] = "R"
+        self.assertFalse(boards_equal(make_board(), board2))
+        self.assertFalse(boards_equal(None, make_board()))
+
+
+class AutoPlayerTests(unittest.TestCase):
+    def _make_player(self, *, state, clicker=None, api=None, enabled=True, active=True, notify=None):
+        board_coords = make_coords()
+        notify_calls = []
+        player = AutoPlayer(
+            enabled=enabled,
+            active_check=lambda: active,
+            board_provider=lambda: state["board"],
+            region_provider=lambda: REGION,
+            board_coords_provider=lambda: board_coords,
+            game_titles_provider=lambda: ["JJ象棋"],
+            clicker_factory=lambda: clicker,
+            input_api=api if api is not None else FakeApi(),
+            notify=notify or notify_calls.append,
+        )
+        player.CLICK_DELAY_SEC = 0.0
+        player.MOVE_SETTLE_SEC = 0.0
+        player.CLICK_HOLD_SEC = 0.0
+        player.BETWEEN_CLICKS_SEC = 0.0
+        player.RESTORE_DELAY_SEC = 0.0
+        player.VERIFY_TIMEOUT_SEC = 0.08
+        player.VERIFY_INTERVAL_SEC = 0.01
+        player.ACTIVATE_WAIT_SEC = 0.0
+        self.addCleanup(player.shutdown)
+        return player, notify_calls
+
+    def test_disabled_or_not_auto_execute_rejected(self):
+        clicker = FakeClicker()
+        state = {"board": make_board()}
+        player, _ = self._make_player(state=state, clicker=clicker, enabled=False)
+        self.assertFalse(player.submit("h2e2", True, state["board"]))
+        player.set_enabled(True)
+        self.assertFalse(player.submit("h2e2", True, state["board"], auto_execute=False))
+        time.sleep(0.05)
+        self.assertEqual(clicker.clicks, [])
+
+    def test_inactive_check_rejected(self):
+        clicker = FakeClicker()
+        state = {"board": make_board()}
+        player, _ = self._make_player(state=state, clicker=clicker, active=False)
+        self.assertFalse(player.submit("h2e2", True, state["board"]))
+        time.sleep(0.05)
+        self.assertEqual(clicker.clicks, [])
+
+    def test_successful_click_sequence(self):
+        state = {"board": make_board()}
+
+        def on_click(count, _pos):
+            if count == 2:  # 点完终点后，识别到的局面变成新局面
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        player, notify_calls = self._make_player(state=state, clicker=clicker)
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        expected_src = cell_to_screen(7, 7, REGION, make_coords())
+        expected_dst = cell_to_screen(7, 4, REGION, make_coords())
+        self.assertEqual(clicker.clicks, [expected_src, expected_dst])
+        # 光标最终回到原位
+        self.assertEqual(clicker.moves[-1], (10, 20))
+        self.assertEqual(notify_calls, [])
+        # 同一局面同一着法重复推送会被去重
+        self.assertFalse(player.submit("h2e2", True, make_board()))
+
+    def test_stale_board_before_click_is_skipped(self):
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        player, _ = self._make_player(state=state, clicker=clicker)
+        player.CLICK_DELAY_SEC = 0.05
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        state["board"] = make_board(with_cannon=False)  # 推荐过期：局面已变
+        self.assertTrue(player.wait_idle(1.0))
+        self.assertEqual(clicker.clicks, [])
+
+    def test_blocked_window_aborts(self):
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        api = FakeApi(blocked=True, activate_ok=False)
+        player, notify_calls = self._make_player(state=state, clicker=clicker, api=api)
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(1.0))
+        self.assertEqual(clicker.clicks, [])
+        self.assertTrue(any("自动走子" in m for m in notify_calls))
+        self.assertEqual(api.activated, [1234])
+
+    def test_background_window_is_activated_before_click(self):
+        state = {"board": make_board()}
+
+        def on_click(count, _pos):
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        api = FakeApi(background=True, activate_ok=True)
+        player, notify_calls = self._make_player(state=state, clicker=clicker, api=api)
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(api.activated, [1234])
+        self.assertEqual(len(clicker.clicks), 2)
+        self.assertEqual(notify_calls, [])
+
+    def test_activation_allows_click(self):
+        state = {"board": make_board()}
+
+        def on_click(count, _pos):
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        api = FakeApi(blocked=True, activate_ok=True)
+        player, _ = self._make_player(state=state, clicker=clicker, api=api)
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 2)
+        self.assertEqual(api.activated, [1234])
+
+    def test_no_board_change_retries_then_notifies(self):
+        state = {"board": make_board()}
+        clicker = FakeClicker()  # 点击后棋盘一直不变
+        player, notify_calls = self._make_player(state=state, clicker=clicker)
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 4)  # 两次尝试 × (起点+终点)
+        self.assertTrue(any("未生效" in m for m in notify_calls))
+
+    def test_stops_clicking_when_disabled(self):
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        player, _ = self._make_player(state=state, clicker=clicker)
+        player.CLICK_DELAY_SEC = 0.05
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        player.set_enabled(False)
+        time.sleep(0.15)
+        self.assertEqual(clicker.clicks, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

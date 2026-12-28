@@ -44,11 +44,3 @@ class ThemeManager:
             context.theme = theme_name
             context.save_config()
             print(f"Applied theme: {theme_name}")
-
-    @staticmethod
-    def toggle_theme():
-        """切换主题"""
-        current_theme = getattr(context, 'theme', ThemeManager.THEME_LIGHT)
-        new_theme = ThemeManager.THEME_DARK if current_theme == ThemeManager.THEME_LIGHT else ThemeManager.THEME_LIGHT
-        ThemeManager.apply_theme(new_theme)
-        return new_theme

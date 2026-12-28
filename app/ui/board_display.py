@@ -333,13 +333,6 @@ class BoardCanvas(QLabel):
         self.rotation_angle = (self.rotation_angle + 5) % 360
         self.update()
     
-    def next_board(self):
-        self.current_board_index = (self.current_board_index + 1) % len(self.board_options)
-        self.board_bg = QPixmap(self.board_options[self.current_board_index])
-        context.board_index = self.current_board_index
-        context.save_config()
-        self.update()
-    
     def clear_board(self):
         self.pieces = []
         self.move_arrow = None
@@ -396,9 +389,6 @@ class BoardDisplay(QWidget):
     # 代理方法，让外部调用像以前一样
     def update_board(self, *args, **kwargs):
         self.board_canvas.update_board(*args, **kwargs)
-        
-    def next_board(self):
-        self.board_canvas.next_board()
         
     def clear_board(self):
         self.board_canvas.clear_board()

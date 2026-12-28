@@ -46,10 +46,10 @@
   "JJ": { ... },
   "TT": { ... },
   "platform": "JJ",
-  "analysis_mode": "continuous",
   "board_index": 2,
   "theme": "dark",
   "side_lock": "auto",
+  "auto_play": false,
   "auto_restart_minutes": 30.0,
   "engine_params": { "movetime": "8000", "depth": "20", "goParam": "depth" }
 }
@@ -59,10 +59,10 @@
 |---|---|---|---|
 | `JJ` / `TT` | object | 见 §2.2 | 两个平台各自的棋盘标定数据；切换平台只改 `platform`，两份标定都保留 |
 | `platform` | string | `"JJ"` / `"TT"`，缺省 `TT` | 当前平台。JJ=微信小程序「JJ象棋」，TT=「天天象棋」。窗口标题精确匹配，见 `board_locator.py::game_titles` |
-| `analysis_mode` | string | `"continuous"`（默认，实际主用）/ `"timer"` | 连续截图模式：`_continuous_capture_worker` 每 0.18 s 截一次棋盘并入队（`screenshot.py`）。`timer` 为 UI 保留的计时模式（`main_window.py::toggle_timer`），当前主流程仍以连续采集为准 |
-| `board_index` | int | `0..n`，缺省 0 | **助手自身棋盘展示区**使用的底图皮肤索引（`board_display.py::next_board`），不影响 JJ 游戏画面识别；当前为 2 |
-| `theme` | string | `"dark"` / `"light"`，缺省 `light` | 助手界面 QSS 主题（`app/themes/`） |
-| `side_lock` | string | `"auto"` / `"red"` / `"black"`，缺省 `auto` | 己方执子颜色锁定。`auto` 自动判断；手动指定后用于轮次/着法方向判定（`context.py`、`main_window.py::on_side_selected`） |
+| `board_index` | int | `0..n`，缺省 0 | **助手自身棋盘展示区**使用的底图皮肤索引（对应 `app/images/media/chessboard*.png`），不影响 JJ 游戏画面识别；当前为 2。已无 UI 入口，改配置后重启生效 |
+| `theme` | string | `"dark"` / `"light"`，缺省 `light` | 助手界面 QSS 主题（`app/themes/`）。已无 UI 入口，改配置后重启生效 |
+| `side_lock` | string | `"auto"` / `"red"` / `"black"`，缺省 `auto` | 己方执子颜色锁定的兜底值（界面上已去掉该菜单）。`auto` 时按将帅位置自动判断红黑；仅当将帅缺失时用此值兜底（`context.py`、`checker.py`） |
+| `auto_play` | bool | 默认 `false` | **自动走子**开关（界面「自动走子」按钮，状态会保存）。`true` 时，助手在给出主推荐着法后自动用鼠标点击游戏棋盘的起点/终点完成落子；点击前校验局面未过期、起点属于我方、游戏窗口在前台且未被遮挡，点击后等待识别到棋盘变化（没变化最多重试 1 次）。日志/提示关键字「自动走子」；代码见 `app/chess/auto_player.py` |
 | `auto_restart_minutes` | number | `30.0`；`<= 0` 关闭 | 定时清理重启间隔（分钟）。到点后 `main_window.py::_auto_restart` 用 detached 新进程拉起 `.venv\Scripts\python.exe -u <app\main.py>`，再正常退出旧进程（重启前会先释放单实例锁，拉起失败会重新抢回锁）。测试时可临时改成 `0.4` 验证，验证后改回 30 |
 | `engine_params` | object | 见 §2.3 | Pikafish UCI 分析参数（字符串值，UI 加减按钮直接改） |
 
@@ -96,7 +96,7 @@
 - `{left, top, width, height}`，单位物理像素，用于 `mss.grab()` 截图。
 - 写入时机：
   1. 首次自动定位成功时 `board_locator.py` 约 993–999 行写入（同时写两个头像区并 `save_config()`）；
-  2. UI「重新定位」手动两点定位完成后 `main_window.py::ManualPositioner.confirm_position`（约 1460 行）写入。
+  2. UI 底部「定位」按钮手动两点定位完成后 `main_window.py::ManualPositioner.confirm_position` 写入。
 - 运行时**每帧并不直接使用这个静态矩形**：`screenshot.py::_continuous_capture_worker` 每 0.18 s 调 `board_locator.resolve_current_board_region()`，按当前 JJ 窗口实时边界重算：
   1. 优先 `_detect_jj_grid()` 实时格线自标定（3 秒缓存；窗口尺寸不变时 30 秒长缓存）；
   2. 其次用 `board_fractions`（相对窗口比例）映射；
@@ -115,9 +115,9 @@
 
 | 字段 | 说明 |
 |---|---|
-| `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。UI 参数菜单可切换（`main_window.py` 约 273–284、843–855 行）。**默认 `"depth"`（界面显示 `20`）**；切到 `movetime` 时参数框直接显示毫秒数（如 `8000`），注意 2000–20000 的加减步长为 2000 |
-| `depth` | 深度值（UCI `go depth N` 的意图值），UI 加减范围约 2–200；默认 `20` |
-| `movetime` | 时间预算毫秒，UI 加减范围约 2000–20000；默认 `8000`，仅在 `goParam="movetime"` 时显示/生效（非法值回退 `3000`） |
+| `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。**默认 `"depth"`（界面显示 `20`）**；界面已去掉 depth/movetime 切换，UI 始终按 depth 显示和调整（启动时若配置不是 depth 会自动改回 depth）。如需固定毫秒预算，可退出助手后手改运行时配置的 `goParam`/`movetime`（此时界面上的 depth 数值不参与计算） |
+| `depth` | 深度值（UCI `go depth N` 的意图值），界面 −/+ 范围 1–200；默认 `20` |
+| `movetime` | 时间预算毫秒；默认 `8000`，仅在 `goParam="movetime"` 时生效（非法值回退 `3000`）。界面已无入口，仅配置保留 |
 
 **实现细节（`app/chess/engine.py::resolve_go_command`）**：Pikafish 在同时给 depth 时会忽略 movetime，而无界深搜在复杂局面可能超过 35 秒读超时，所以 `goParam="depth"` 时程序会把深度意图**换算成有界时间预算**：
 
@@ -244,6 +244,6 @@ Start-Process -FilePath ".venv\Scripts\python.exe" `
   -RedirectStandardError "gui_err.log" -RedirectStandardOutput "gui_out.log" `
   -WindowStyle Hidden
 
-# 运行单元测试（38 个，离线）
+# 运行单元测试（78 个，离线）
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```

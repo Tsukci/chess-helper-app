@@ -31,7 +31,6 @@ class ChessCaptureManager:
     
     def __init__(self):
         self.context = context
-        self.manual_trigger = False  # 手动触发标志
         self.stop_event = threading.Event() # 整个截图流程的停止事件
         self.process_queue = queue.Queue(maxsize=MAX_PENDING_FRAMES)  # 存放识别任务的队列（有界）
         self.result_queue = queue.Queue()   # 存放识别和检查结果的队列
@@ -319,27 +318,3 @@ class ChessCaptureManager:
         # 不再依赖头像状态，直接截图，由Processor根据标记判断轮次
         print(f"执行重试截图任务,理由:--- ({reason})")
         return self._capture_and_enqueue(board_region, force_output=True)
-    
-    def manually_capture_once(self):
-        """
-        执行一次完整的监控与截图流程，模拟重试逻辑
-        """
-        try:
-            # 1. 停止引擎当前活动
-            self.context.get_engine()._send_command('stop')
-            
-            # 2. 彻底重置所有状态
-            self.context.reset_checker()
-            self.context.history.clear()
-            self.context.base_fen = None # 显式清除锚点
-            print("Debug - 手动刷新 (Hard Reset): History, BaseFen, Checker Cleared.")
-            
-            # 3. 复用重试截图逻辑（自动检测头像状态并强制截图）
-            if self._execute_retry_capture('手动刷新重置'):
-                 return True
-            return False
-                
-        except Exception as e:
-            print(f"执行单次截图流程失败: {e}")
-            return False
-    

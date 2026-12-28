@@ -3,11 +3,11 @@ import queue
 import threading
 import sys
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QApplication, QMenu, QSizePolicy)
-from PySide6.QtCore import Qt, QSize, QPoint, QTimer, QEvent, QObject, Signal, QByteArray
+                             QLabel, QPushButton, QApplication, QSizePolicy)
+from PySide6.QtCore import Qt, QPoint, QTimer, QEvent, QObject, Signal, QByteArray
 import json
 import subprocess
-from PySide6.QtGui import QFont, QKeyEvent, QCursor, QPixmap, QIcon
+from PySide6.QtGui import QFont, QCursor, QPixmap
 from pynput import mouse
 from app.tools.utils import resource_path
 from app.chess.screenshot import ChessCaptureManager
@@ -18,8 +18,8 @@ from app.chess.history import MoveHistory
 from app.chess.message import Message, MessageType
 from app.chess.message_bus import message_bus
 from app.chess.context import context, consume_app_restart_request, write_restart_request, clear_restart_request
+from app.chess.auto_player import AutoPlayer
 from app.ui.board_display import BoardDisplay
-from app.chess.processor import ChessProcess
 from app.themes.theme_manager import ThemeManager
 
 class MainWindow(QMainWindow):
@@ -109,6 +109,10 @@ class MainWindow(QMainWindow):
         # 初始化上下文
         context.load_config()
         self.engine_params = context.get_engine_params()
+        # 界面只保留 depth 强度调整（不再是 movetime 毫秒模式），运行时配置同步一下
+        if self.engine_params.get("goParam") != "depth":
+            self.engine_params["goParam"] = "depth"
+            context.update_engine_params(self.engine_params)
         
         # 定时清理重启：连轴跑久了内存/线程会涨，隔一段时间自动换一个新进程
         self._auto_restart_timer = QTimer(self)
@@ -137,35 +141,23 @@ class MainWindow(QMainWindow):
         middle_buttons_layout.setContentsMargins(0, 0, 0, 0)  # 移除底部边距，保持与主布局间距一致
         
         
-        # 移除游戏选择按钮及菜单
-        
-        # 创建手动刷新按钮
-        self.manual_refresh_btn = QPushButton("刷新")
-        self.manual_refresh_btn.setFixedSize(75, 35)  # 与游戏平台按钮保持一致
-        self.manual_refresh_btn.setFont(QFont("Arial", 11))
-        self.manual_refresh_btn.setObjectName("secondary")
-        # 移除内联样式，使用主题样式表
-        self.manual_refresh_btn.setStyleSheet("")
-        self.manual_refresh_btn.clicked.connect(self.on_manual_capture)
-        middle_buttons_layout.addWidget(self.manual_refresh_btn)
-
-        # 创建变招按钮
-        self.change_move_btn = QPushButton("变招")
-        self.change_move_btn.setFixedSize(75, 35)  # 与其他按钮保持一致
-        self.change_move_btn.setFont(QFont("Arial", 11))
-        self.change_move_btn.setObjectName("secondary")
-        # 移除内联样式，使用主题样式表
-        self.change_move_btn.setStyleSheet("")
-        self.change_move_btn.clicked.connect(self.on_change_move)
-        middle_buttons_layout.addWidget(self.change_move_btn)
-        
-        # 添加其他按钮
+        # 开始/停止
         self.start_btn = QPushButton("开始")
         self.start_btn.setFixedHeight(35)
         self.start_btn.setFont(QFont("Arial", 13))
         self.start_btn.setObjectName("primary")
         self.start_btn.clicked.connect(self.on_start)
-        middle_buttons_layout.addWidget(self.start_btn)
+        middle_buttons_layout.addWidget(self.start_btn, 2)
+
+        # 自动走子开关：开启后由助手自动点击游戏棋盘（见 app/chess/auto_player.py）
+        self.auto_play_btn = QPushButton("自动走子：关")
+        self.auto_play_btn.setCheckable(True)
+        self.auto_play_btn.setFixedHeight(35)
+        self.auto_play_btn.setFont(QFont("Arial", 11))
+        self.auto_play_btn.setObjectName("secondary")
+        self.auto_play_btn.setToolTip("开启后，助手会用鼠标自动点击游戏棋盘走出推荐着法（需先开始分析）")
+        self.auto_play_btn.clicked.connect(self.on_toggle_auto_play)
+        middle_buttons_layout.addWidget(self.auto_play_btn, 1)
         
         main_layout.addLayout(middle_buttons_layout)
         
@@ -190,102 +182,16 @@ class MainWindow(QMainWindow):
         self.exit_btn.clicked.connect(self.on_exit)
         control_layout.addWidget(self.exit_btn, 1)  # Stretch factor 1
         
-        # 创建棋盘定位按钮 - 改为下拉菜单样式
-        self.board_btn = QPushButton("设置")
-        self.board_btn.setFixedHeight(35)
-        self.board_btn.setFont(QFont("Arial", 11))
-        self.board_btn.setObjectName("tertiary")
-        # 加载并设置箭头图标
-        # arrow_icon = QIcon(resource_path('images', 'pulldown_arrow.png'))
-        # self.board_btn.setIcon(arrow_icon)
-        self.board_btn.setIconSize(QSize(12, 12))
-        # 移除内联样式，使用主题样式表
-        self.board_btn.setStyleSheet("")
-        self.board_btn.clicked.connect(self.show_board_menu)
-        control_layout.addWidget(self.board_btn, 2)  # Stretch factor 2 (Wider)
+        # 手动重新定位（自动定位失败时的兜底）
+        self.reposition_btn = QPushButton("定位")
+        self.reposition_btn.setFixedHeight(35)
+        self.reposition_btn.setFont(QFont("Arial", 11))
+        self.reposition_btn.setObjectName("tertiary")
+        self.reposition_btn.setToolTip("自动定位失败时，手动点击棋盘左上角与右下角重新定位")
+        self.reposition_btn.clicked.connect(self.on_reposition)
+        control_layout.addWidget(self.reposition_btn, 1)
         
-        # 创建棋盘设置菜单
-        self.board_menu = QMenu(self)
-        self.board_menu.setStyleSheet("")
-        self.manual_position_action = self.board_menu.addAction("手动定位")
-        self.change_board_action = self.board_menu.addAction("更换棋盘")
-        self.manual_position_action.triggered.connect(self.on_reposition)
-        self.change_board_action.triggered.connect(self.on_change_board_bg)
-        
-        self.change_theme_action = self.board_menu.addAction("更换主题")
-        self.change_theme_action.triggered.connect(self.on_change_theme)
-
-        # 己方颜色锁定（自动识别 / 我是红方 / 我是黑方）
-        self.side_auto_action = self.board_menu.addAction("自动识别己方")
-        self.side_red_action = self.board_menu.addAction("我是红方")
-        self.side_black_action = self.board_menu.addAction("我是黑方")
-        for _side_action in (self.side_auto_action, self.side_red_action, self.side_black_action):
-            _side_action.setCheckable(True)
-        self.side_auto_action.triggered.connect(lambda: self.on_side_selected("auto"))
-        self.side_red_action.triggered.connect(lambda: self.on_side_selected("red"))
-        self.side_black_action.triggered.connect(lambda: self.on_side_selected("black"))
-        self._refresh_side_actions()
-        
-        # 创建"其他设置"按钮
-        self.settings_btn = QPushButton("其他") 
-        self.settings_btn.setFixedHeight(35)
-        self.settings_btn.setFont(QFont("Arial", 11))
-        self.settings_btn.setObjectName("tertiary")
-        # 加载并设置箭头图标
-        # arrow_icon = QIcon(resource_path('images', 'pulldown_arrow.png'))
-        # self.settings_btn.setIcon(arrow_icon)
-        self.settings_btn.setIconSize(QSize(12, 12))
-        # 移除内联样式，使用主题样式表
-        self.settings_btn.setStyleSheet("")
-        # 不再使用checkable属性
-        self.settings_btn.clicked.connect(self.show_settings_menu)
-        control_layout.addWidget(self.settings_btn, 2)  # Stretch factor 2 (Wider)
-        
-        # 创建设置菜单
-        self.settings_menu = QMenu(self)
-        self.settings_menu.setStyleSheet("")
-        self.continuous_action = self.settings_menu.addAction("连续识别")
-        self.timer_action = self.settings_menu.addAction("计时识别")
-        # 设置菜单项可选中
-        self.continuous_action.setCheckable(True)
-        self.timer_action.setCheckable(True)
-        # 设置初始选中状态
-        self.continuous_action.setChecked(context.analysis_mode == "continuous")  # 根据配置设置初始状态
-        self.timer_action.setChecked(context.analysis_mode == "timer")  # 根据配置设置初始状态
-        self.continuous_action.triggered.connect(self.toggle_continuous)
-        self.timer_action.triggered.connect(self.toggle_timer)
-        
-        # 创建参数选择按钮
-        self.param_btn = QPushButton("引擎参数")
-        self.param_btn.setFixedHeight(35)
-        self.param_btn.setFont(QFont("Arial", 11))
-        self.param_btn.setObjectName("tertiary")
-        # 加载并设置箭头图标
-        # arrow_icon = QIcon('app/images/pulldown_arrow.png')
-        # self.param_btn.setIcon(arrow_icon)
-        self.param_btn.setIconSize(QSize(12, 12))
-        # 移除内联样式，使用主题样式表
-        self.param_btn.setStyleSheet("")
-        self.param_btn.clicked.connect(self.show_param_menu)
-        control_layout.addWidget(self.param_btn, 2)  # Stretch factor 2 (Wider, same as others)
-        
-        # 创建参数菜单
-        self.param_menu = QMenu(self)
-        self.param_menu.setStyleSheet("")
-        self.depth_action = self.param_menu.addAction("depth")
-        self.movetime_action = self.param_menu.addAction("movetime")
-        self.depth_action.setCheckable(True)
-        self.movetime_action.setCheckable(True)
-        self.depth_action.triggered.connect(lambda: self.on_param_selected("depth"))
-        self.movetime_action.triggered.connect(lambda: self.on_param_selected("movetime"))
-        
-        # 设置初始选中状态
-        if self.engine_params["goParam"] == "depth":
-            self.depth_action.setChecked(True)
-        else:
-            self.movetime_action.setChecked(True)
-        
-        # 创建参数调整按钮
+        # 引擎参数：只保留 depth 强度调整（实际耗时换算见悬停提示）
         param_layout = QHBoxLayout()
         param_layout.setSpacing(self.spacing_tight)
         
@@ -298,7 +204,7 @@ class MainWindow(QMainWindow):
         self.decrease_btn.clicked.connect(self.on_decrease_param)
         param_layout.addWidget(self.decrease_btn)
         
-        self.param_label = QLabel(self.engine_params[self.engine_params["goParam"]])
+        self.param_label = QLabel(str(self.engine_params.get("depth", "20")))
         self.param_label.setAlignment(Qt.AlignCenter)
         self.param_label.setFixedHeight(35)
         self.param_label.setObjectName("paramLabel")
@@ -338,20 +244,32 @@ class MainWindow(QMainWindow):
         self.is_running = False
         self.is_stopping = False  # 添加停止标志，防止手动停止与自动停止冲突
         self.lines = ["", "", ""]
+        # 最近一次识别到的棋盘局面（自动走子点击前校验推荐是否过期）
+        self._latest_board_array = None
         self.update_text("等待获取棋局...", MessageType.STATUS)
-        
+
         # 应用当前主题
         ThemeManager.apply_theme(context.theme)
-        
-        # 初始化图标
-        self.update_icons()
-        
+
         # 初始化状态
         self.last_detected_platform = None
-        
+
         # 初始化平台检测器
         self.platform_detector = BoardLocator(context)
-        
+
+        # 自动走子模式（默认关闭；开关状态持久化到配置 auto_play）
+        self.auto_player = AutoPlayer(
+            enabled=bool(getattr(context, "auto_play", False)),
+            active_check=lambda: self.is_running,
+            board_provider=self._auto_play_latest_board,
+            region_provider=self._auto_play_board_region,
+            board_coords_provider=lambda: context.board_coords,
+            game_titles_provider=self._auto_play_game_titles,
+            notify=self._auto_play_notify,
+        )
+        self.auto_play_btn.setChecked(bool(getattr(context, "auto_play", False)))
+        self._refresh_auto_play_btn()
+
         # 启动时执行一次平台检测（延迟执行以确保窗口完全加载），并强制显示结果，未检测到则开启轮询
         QTimer.singleShot(100, lambda: self.check_platform_change(notify_always=True, schedule_next=True))
         # 检测到游戏窗口后自动开始分析，免去每次手动点开始
@@ -423,52 +341,62 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def on_engine_param_changed(self, param):
-        """处理引擎参数改变"""
-        self.engine_params["goParam"] = param
-        self.param_label.setText(self.engine_params[param])
-        self._update_param_hint()
-        context.update_engine_params(self.engine_params)
-
     def on_increase_param(self):
-        """增加参数值"""
-        # 获取当前参数
+        """增加 depth 强度"""
         engine_params = context.get_engine_params()
-        key = engine_params["goParam"]
-        param_value = int(engine_params[key])
-        
-        if key == "depth" and param_value < 200:
+        param_value = int(engine_params.get("depth", 20))
+        if param_value < 200:
             param_value += 1
-        elif key == "movetime" and param_value < 20000:
-            param_value += 2000
-        
-        # 更新参数
-        engine_params[key] = str(param_value)
+        engine_params["depth"] = str(param_value)
+        engine_params["goParam"] = "depth"
         context.update_engine_params(engine_params)
-        
-        # 更新显示
         self.param_label.setText(str(param_value))
         self._update_param_hint()
 
     def on_decrease_param(self):
-        """减少参数值"""
-        # 获取当前参数
+        """减少 depth 强度"""
         engine_params = context.get_engine_params()
-        key = engine_params["goParam"]
-        param_value = int(engine_params[key])
-        
-        if key == "depth" and param_value > 1:
+        param_value = int(engine_params.get("depth", 20))
+        if param_value > 1:
             param_value -= 1
-        elif key == "movetime" and param_value > 2000:
-            param_value -= 2000
-        
-        # 更新参数
-        engine_params[key] = str(param_value)
+        engine_params["depth"] = str(param_value)
+        engine_params["goParam"] = "depth"
         context.update_engine_params(engine_params)
-        
-        # 更新显示
         self.param_label.setText(str(param_value))
         self._update_param_hint()
+
+    # ---------- 自动走子（自动点击棋盘） ----------
+
+    def _refresh_auto_play_btn(self):
+        on = bool(self.auto_play_btn.isChecked())
+        self.auto_play_btn.setText("自动走子：开" if on else "自动走子：关")
+        font = self.auto_play_btn.font()
+        font.setBold(on)
+        self.auto_play_btn.setFont(font)
+
+    def on_toggle_auto_play(self):
+        enabled = bool(self.auto_play_btn.isChecked())
+        context.auto_play = enabled  # 持久化到运行时配置，下次启动保持
+        self.auto_player.set_enabled(enabled)
+        self._refresh_auto_play_btn()
+        self.update_text("自动走子已开启" if enabled else "自动走子已关闭", MessageType.STATUS)
+        print(f"自动走子: {'开启' if enabled else '关闭'}", flush=True)
+
+    def _auto_play_latest_board(self):
+        b = self._latest_board_array
+        return [row[:] for row in b] if b else None
+
+    def _auto_play_board_region(self):
+        """当前棋盘区域（与截图用同一个 locator，保证点击坐标和识别坐标一致）"""
+        locator = getattr(self.capture_manager, "board_locator", None) or self.platform_detector
+        return locator.resolve_current_board_region()
+
+    def _auto_play_game_titles(self):
+        titles = getattr(self.platform_detector, "game_titles", {}) or {}
+        return list(titles.get(context.platform, []))
+
+    def _auto_play_notify(self, text):
+        message_bus.publish(Message(MessageType.STATUS, text))
 
     def on_start(self):
         """开始/停止按钮事件"""
@@ -490,6 +418,7 @@ class MainWindow(QMainWindow):
         # 立即更新UI状态
         self.is_running = False
         self.start_btn.setText("开始")
+        self.auto_player.cancel_pending()  # 停止后不再自动点击
         
         # 清空界面状态
         self.board_display.clear_board()
@@ -577,13 +506,30 @@ class MainWindow(QMainWindow):
                         result.kwargs['array'], 
                         step_info=result.kwargs.get('step_info')
                     )
+                    arr = result.kwargs.get('array')
+                    self._latest_board_array = [row[:] for row in arr] if arr else None
                     self.update_text(result.content, result.type)
                 elif result.type == MessageType.PIECES:
                     # 更新棋子位置
-                    self.board_display.update_pieces(result.kwargs['array'])
+                    arr = result.kwargs['array']
+                    self.board_display.update_pieces(arr)
+                    self._latest_board_array = [row[:] for row in arr] if arr else None
                 elif result.type == MessageType.MOVE_CODE:
                     # 更新着法箭头
                     self.board_display.update_arrow(result.content, result.kwargs['is_red'])
+                    # 自动走子：仅在开启时点击主推荐着法；处理器附带的局面快照用于过期校验
+                    expected_board = result.kwargs.get('board_array')
+                    if expected_board is not None:
+                        self._latest_board_array = [row[:] for row in expected_board]
+                    try:
+                        self.auto_player.submit(
+                            result.content,
+                            result.kwargs.get('is_red', True),
+                            expected_board or self._latest_board_array,
+                            auto_execute=result.kwargs.get('auto_execute', True),
+                        )
+                    except Exception as e:
+                        print(f"自动走子提交失败: {e}", flush=True)
                 elif result.type == MessageType.MOVE_TEXT:
                     # 显示着法文本
                     self.update_text(result.content, result.type)
@@ -773,38 +719,6 @@ class MainWindow(QMainWindow):
 
     # 定位点相关方法已移至ManualPositioner类中
     
-    def show_settings_menu(self):
-        """显示设置菜单"""
-        self.settings_menu.exec_(self.settings_btn.mapToGlobal(self.settings_btn.rect().bottomLeft()))
-
-
-
-    def toggle_continuous(self):
-        """切换连续识别模式"""
-        # 如果已经是连续模式，保持选中状态
-        if context.analysis_mode == "continuous":
-            self.continuous_action.setChecked(True)
-            return
-            
-        # 切换到连续模式
-        self.continuous_action.setChecked(True)
-        self.timer_action.setChecked(False)
-        context.analysis_mode = "continuous"
-        context.save_config()
-
-    def toggle_timer(self):
-        """切换计时识别模式"""
-        # 如果已经是计时模式，保持选中状态
-        if context.analysis_mode == "timer":
-            self.timer_action.setChecked(True)
-            return
-            
-        # 切换到计时模式
-        self.timer_action.setChecked(True)
-        self.continuous_action.setChecked(False)
-        context.analysis_mode = "timer"
-        context.save_config()
-
     def on_reposition(self):
         """处理重新定位选项"""
         # 手动定位前先停止当前运行的任务
@@ -833,112 +747,6 @@ class MainWindow(QMainWindow):
             return True
         return super().event(event)
 
-    def on_manual_capture(self):
-        """手动触发一次完整的监控与截图流程"""
-        if self.capture_manager and self.is_running:
-            # 设置手动触发标志
-            self.capture_manager.manual_trigger = True
-            # 执行一次完整的监控与截图流程
-            success = self.capture_manager.manually_capture_once()
-            if success:
-                self.update_text("重置数据并重新分析...", MessageType.STATUS)
-            else:
-                self.update_text("重置失败", MessageType.ERROR)
-        else:
-            self.update_text("请先点击开始按钮", MessageType.STATUS)
-
-
-    def on_change_move(self):
-        """请求变招"""
-        try:
-             # 创建临时的 Processor 实例来处理请求
-             # 注意：状态（checker, history）是共享的，所以可以这样做
-             process = ChessProcess.from_context(context)
-             
-             # 异步执行，避免阻塞 UI
-             import threading
-             threading.Thread(target=process.request_alternative_move, daemon=True).start()
-             
-             self.update_text("正在计算变招...", MessageType.STATUS)
-        except Exception as e:
-             print(f"变招请求失败: {e}")
-             self.update_text(f"变招失败: {e}", MessageType.ERROR)
-
-    def show_param_menu(self):
-        """显示参数菜单"""
-        self.param_menu.exec_(self.param_btn.mapToGlobal(self.param_btn.rect().bottomLeft()))
-    
-    def on_param_selected(self, param):
-        """处理参数选择"""
-        # 更新选中状态
-        self.depth_action.setChecked(param == "depth")
-        self.movetime_action.setChecked(param == "movetime")
-        
-        self.engine_params["goParam"] = param
-        self.param_label.setText(self.engine_params[param])
-        self._update_param_hint()
-        context.update_engine_params(self.engine_params)
-
-    def show_board_menu(self):
-        """显示棋盘定位菜单"""
-        self.board_menu.exec_(self.board_btn.mapToGlobal(self.board_btn.rect().bottomLeft()))
-    
-    def on_change_board_bg(self):
-        """更换棋盘底图"""
-        self.board_display.next_board()
-    
-    def on_change_theme(self):
-        """更换主题"""
-        new_theme = ThemeManager.toggle_theme()
-        self.update_icons()
-        print(f"Theme switched to: {new_theme}")
-
-    def _refresh_side_actions(self):
-        """根据当前锁定状态刷新菜单项勾选"""
-        lock = context.side_lock
-        self.side_auto_action.setChecked(lock == "auto")
-        self.side_red_action.setChecked(lock == "red")
-        self.side_black_action.setChecked(lock == "black")
-
-    def on_side_selected(self, mode: str):
-        """切换己方颜色锁定: auto / red / black"""
-        context.side_lock = mode
-        self._refresh_side_actions()
-        # 应用到当前检查器，并清空历史与锚点重新认局面
-        checker = context.get_checker()
-        if checker:
-            if mode == "red":
-                checker.is_red = True
-            elif mode == "black":
-                checker.is_red = False
-            context.reset_checker()
-        context.history.clear()
-        context.base_fen = None
-        print(f"己方颜色锁定: {mode}")
-
-    def update_icons(self):
-        """根据当前主题更新图标"""
-        # Determine icon name based on theme
-        # Light theme -> black arrow, Dark theme -> white arrow
-        icon_name = 'pulldown_arrow_black.png' if context.theme == 'light' else 'pulldown_arrow.png'
-        icon_path = resource_path('images', icon_name)
-        
-        # Check if file exists to avoid crash if generation failed
-        if not os.path.exists(icon_path):
-            icon_path = resource_path('images', 'pulldown_arrow.png')
-            
-        arrow_icon = QIcon(icon_path)
-        
-        # Update buttons if they exist
-        if hasattr(self, 'game_btn'):
-            self.game_btn.setIcon(arrow_icon)
-        if hasattr(self, 'board_btn'):
-            self.board_btn.setIcon(arrow_icon)
-        if hasattr(self, 'settings_btn'):
-            self.settings_btn.setIcon(arrow_icon)
-        if hasattr(self, 'param_btn'):
-            self.param_btn.setIcon(arrow_icon)
-    
     # ---------- 定时清理重启 ----------
 
     def _schedule_auto_restart(self):
@@ -1103,6 +911,7 @@ class MainWindow(QMainWindow):
         # 停止所有线程和监听器
         if hasattr(self, 'manual_positioner'):
             self.manual_positioner.cleanup()
+        self.auto_player.shutdown()  # 停止自动走子后台线程，避免退出过程中再点击
 
         self.close_queue()
         
@@ -1115,26 +924,13 @@ class MainWindow(QMainWindow):
         
         # 优雅退出
         QApplication.quit()
-    
-    def show_game_menu(self):
-        """显示游戏选择菜单"""
-        self.game_menu.exec_(self.game_btn.mapToGlobal(self.game_btn.rect().bottomLeft()))
-    
-    def on_game_selected(self, game):
-        """游戏选择回调"""
-        # 更新选中状态
-        self.jj_action.setChecked(game == "JJ象棋")
-        self.tt_action.setChecked(game == "天天象棋")
-        
-        # 更新平台
-        platform = "JJ" if game == "JJ象棋" else "TT"
-        context.set_platform(platform)
 
     def closeEvent(self, event):
         """窗口关闭时处理"""
         # 停止所有线程和监听器
         if hasattr(self, 'manual_positioner'):
             self.manual_positioner.cleanup()
+        self.auto_player.shutdown()
         self.close_queue()
         
         # 完全退出引擎
@@ -1230,9 +1026,6 @@ class ManualPositioner(QObject):
         # 显示第一步提示
         self.main_window.text_display.setText('<span style="color: red;">第1步：点击棋盘左上角顶点<br>右键点击可取消定位</span>')
         
-        # 初始化图标
-        self.main_window.update_icons()
-
         # 启动鼠标监听
         self.start_mouse_listener()
         print("手动定位已启动")

@@ -539,7 +539,9 @@ class ChessProcess:
         # 局面不连续时（强制同步、历史重置等），必须发送 newgame 命令
         is_newgame = is_newgame_override or state.board_status.is_new_game
         is_red = self.checker.is_red
-        
+        # 本次分析对应的局面快照：自动走子靠它校验「点击时局面是否仍是推荐时的局面」
+        analysis_board = [row[:] for row in state.board_array] if state.board_array else None
+
         # [DEBUG] 追踪关键状态
         logger.debug(f"Analysis Context: IsNewGame={is_newgame}, IsRed={is_red}")
         logger.debug(f"  EngineFEN: {engine_fen if engine_fen else 'startpos'}")
@@ -602,7 +604,9 @@ class ChessProcess:
                     return
                 
                 # 转换并推送结果
-                chinese_move = utils.convert_move_to_chinese(move, self.checker.last_board_array_for_engine, is_red)
+                chinese_move = utils.convert_move_to_chinese(
+                    move, analysis_board or self.checker.last_board_array_for_engine, is_red
+                )
                 
                 # 如果着法无效（起点无棋子或是对方棋子），跳过推送
                 if chinese_move is None:
@@ -617,7 +621,14 @@ class ChessProcess:
                     return
 
                 message_bus.publish(Message(MessageType.MOVE_TEXT, chinese_move))
-                message_bus.publish(Message(MessageType.MOVE_CODE, move, is_red=is_red))
+                # board_array / auto_execute 供「自动走子」使用：
+                # 只对主推荐着法自动点击；局面快照用于点击前校验推荐未过期
+                message_bus.publish(Message(
+                    MessageType.MOVE_CODE, move,
+                    is_red=is_red,
+                    auto_execute=True,
+                    board_array=[row[:] for row in analysis_board] if analysis_board else None,
+                ))
                 message_bus.publish(Message(MessageType.STATUS, "推荐走法："))
                 
             except Exception as e:
@@ -629,63 +640,6 @@ class ChessProcess:
         analysis_thread.start()
         
         return BoardAnalysisState()
-
-    def request_alternative_move(self):
-        """
-        请求变招（获取第二好的着法）。
-        必须在有最近的一步棋分析后调用。
-        """
-        if not hasattr(self.checker, 'last_fen_str') or not self.checker.last_fen_str:
-             logger.error("无法变招：没有最近的棋盘状态")
-             return
-
-        logger.debug("用户请求变招 (MultiPV=2)...")
-        
-        try:
-             # 复用上次的 history 和 FEN
-             # MoveHistory 没有 get_all_moves 方法，需要手动提取
-             move_records = self.history.all_moves()
-             all_moves = " ".join([r.move for r in move_records if r.move])
-             fen_str = self.checker.last_fen_str
-             
-             # 调用引擎获取前2名
-             best_move, fen, pvs = self.engine.get_bestmove(
-                fen_str, 
-                self.checker.is_red, 
-                None, 
-                use_startpos=(self.context.base_fen is None), 
-                moves=all_moves,
-                multipv=2
-             )
-             
-             # 获取第二好的着法
-             alt_move = None
-             # pvs 是按 rank 排序的 list
-             # pvs[0] 是最佳, pvs[1] 是次佳
-             if len(pvs) >= 2:
-                 alt_move = pvs[1]  # get_bestmove 返回的是 move 字符串列表
-             elif len(pvs) == 1:
-                 # 只有一招？那也没办法变
-                 logger.warning("只有唯一着法，无法变招")
-                 return
-             
-             if alt_move:
-                 logger.debug(f"变招成功: {alt_move}")
-                 # 转换并推送
-                 chinese_move = utils.convert_move_to_chinese(alt_move, self.checker.last_board_array_for_engine, self.checker.is_red)
-                 
-                 # 如果着法无效，跳过推送
-                 if chinese_move is None:
-                     return
-                 
-                 # 加上 "(变)" 前缀以示区别
-                 message_bus.publish(Message(MessageType.MOVE_TEXT, f"🥈 {chinese_move}"))
-                 message_bus.publish(Message(MessageType.MOVE_CODE, alt_move, is_red=self.checker.is_red))
-             else:
-                 logger.debug("未找到变招")
-
-        except Exception as e:
-            logger.error(f"变招失败: {e}")
 
 
 def start_process_worker(process_queue, result_queue, stop_event=None):

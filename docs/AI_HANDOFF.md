@@ -1,17 +1,17 @@
 # AI 交接文档（AI_HANDOFF）
 
 > 目的：让下一个接手的 AI（或开发者）在**不重新摸索**的情况下理解、运行、调试并继续开发本项目。
-> 最后更新：2026-12-28 22:35（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
+> 最后更新：2026-12-28 23:55（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
 
 ---
 
 ## 0. 一页速览（TL;DR）
 
-- **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。**只读屏幕、只在自己窗口显示，不注入游戏进程、不模拟点击、不自动走子。**
+- **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。默认只读屏幕；**「自动走子」模式（`auto_play`，默认关闭，仅在用户手动点界面按钮开启时生效）用系统鼠标事件替用户点棋盘落子**（`app/chess/auto_player.py`），不注入游戏进程、不改游戏内存。
 - **仓库**：`D:\Doubao\chess-helper-app`；远端 `https://github.com/Tsukci/chess-helper-app.git`，分支 `main`（另有远端分支 `ui-MatteRetro`，非主线，勿误推）。
 - **运行环境**：Windows 11，物理屏 2520×1680、缩放 175%（Qt 逻辑 1440×960）；Python 3.10.22，虚拟环境 `.venv`（其 `base_prefix` 是共享 conda 环境 `D:\miniconda\envs\myenv`，**不要删除/改动该 conda 环境**）；依赖锁定见 `requirements-windows-lock.txt`。
-- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。
-- **本次提交（2026-12-28，本地 commit，未推送 GitHub）**：性能/稳定性优化 + 单元测试 + CI + 文档同步；详见 §11。
+- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。**2026-12-28 深夜完成第三轮**（见 §6.4）：清理没用的功能/文件（`retrain` 117 MB → 385 KB，删除死代码、无引用资源、49 个诊断脚本、1062 张旧标注截图）+ 新增「自动走子」模式 + 界面精简为 5 类控件；离线单元测试 **78 项**通过，合成窗口上的真实鼠标点击端到端自测通过。
+- **提交状态（均为本地 commit，未推送 GitHub）**：`38fe09c`→`7f0164e`→`1c0a3b7` 已提交（优化/修复/看门狗）；**最新一轮（清理 + 自动走子 + 精简 UI + 文档）在工作区，待提交**；详见 §11。
 - **最容易踩的坑**：
   1. 坐标有两套：`board_coords` 是 **800×900 归一化画布坐标**；`regions.board` 是**物理屏幕像素**。
   2. 日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`（不是 AppData）；DEBUG/print 只在 stdout。启动阶段另有 `[startup] ... ms` INFO 日志。
@@ -19,6 +19,7 @@
   4. 窗口/进程 PID、hwnd 都是易变的，文档里的旧 ID 不能当常量用。
   5. 不要动用户的 v2rayN；GitHub 直连较慢但可通，push 卡住先查网络而不是改代理软件。
   6. 已有实例在跑时再次启动会被单实例锁拦下（弹窗提示后退出）；「定时清理重启」会先释放锁再拉起新进程，不会自杀。
+  7. 自动走子默认关闭；开启后只在「识别到的局面 == 推荐时的局面」且游戏窗口在前台、两个点击点未被遮挡时才点（先点起点、再点终点两次左键），否则放弃并在界面顶部提示短句、日志记录原因。游戏若只认拖拽需改 `AutoPlayer._click` 序列。
 
 ---
 
@@ -29,10 +30,10 @@
 - Python 任务直接用 `D:\Doubao\chess-helper-app\.venv\Scripts\python.exe`（或 `D:\miniconda\python.exe` 对应的 conda 环境），不要重复下载 Python；缺包用该解释器的 `-m pip install`。
 - **不要删除或修改 `D:\miniconda\envs\myenv`**（`.venv` 的 base 环境，共享）。
 - **不要动 v2rayN**（节点切换、进程、配置、订阅、内核都不要碰）；代理不通时只说明情况，由用户操作。
-- 不要请求桌面接管、不要控制鼠标移动/点击/接管光标；窗口前置/移动只用轻量 Win32 API（`SetWindowPos`/`ShowWindow` 等）或让用户自己点。
+- 不要请求桌面接管、不要控制鼠标移动/点击/接管光标；窗口前置/移动只用轻量 Win32 API（`SetWindowPos`/`ShowWindow` 等）或让用户自己点。**唯一例外**：用户 2026-12-28 明确要求「自己下，不需要我下了，自己点」后新增的「自动走子」模式——只在用户手动开启时用 `pynput` 点棋盘，默认关闭、可一键关闭；其它任何任务仍不得移动/点击真实鼠标（写自测时只允许对合成窗口做点击，并在结束后恢复光标）。
 - 环境/工具/脚本不要放到 `D:\豆包下载`（该目录只放交付成品）；本项目的文档属于仓库文件，放在仓库 `docs/` 下。
 - 用户开启「睡眠工作模式」时：连续推进、不再逐步确认；每约 10 分钟对照目标查漏；外部硬阻塞（登录/验证码/网络/付费）最多试 1–2 次，搞不定就挂起并记录待办，不要空转重试。
-- 修改代码前先 Read 当前文件（用户可能手动改过）；不要删除用户的临时文件（根目录 `cell_*.png`、`live_*.png` 等只是被 gitignore，仍在磁盘上）。
+- 修改代码前先 Read 当前文件（用户可能手动改过）。用户 2026-12-28 授权清理没用的内容后，根目录调试残留、`retrain/review/*.png`（1062 张）、`retrain/backup/`、`retrain/work/` 诊断脚本与中间 onnx、无引用图标/日志查看器均已删除（见 §6.4）；未经用户再次同意，不要擅自删除其它文件。
 - 仓库历史提交信息以英文 conventional commits 为主，可沿用。
 
 ---
@@ -52,13 +53,14 @@ process_queue（多线程 worker：proc-0 / proc-1）
 checker（局面合法性、轮次、结算/死局 latch、FEN）
         │  result_queue → result_handler_worker / sort 线程
         ├──► UI：board_display 镜像棋盘 + 推荐走法文字 + 箭头（Qt 主线程刷新）
-        └──► engine.py：Pikafish UCI（pikafish.exe 子进程）分析 FEN
-                 └── bestmove → 推荐文字（如「俥八进五」）
+        ├──► engine.py：Pikafish UCI（pikafish.exe 子进程）分析 FEN
+        │        └── bestmove → MOVE_CODE（推荐文字，如「俥八进五」，带 auto_execute 与 board_array 快照）
+        └──► auto_player.py（仅当 auto_play 开启）：校验局面一致 → 起点/终点两次鼠标左键 → 3 s 内等棋盘变化，最多 2 次
 ```
 
 - 截图、识别、校验、引擎、UI 全部在独立线程/进程，UI 主线程只负责渲染与事件。
 - 消息总线 `app/chess/message_bus.py` + `message.py` 用于跨线程事件（如 `RETRY_CAPTURE`、错误提示、状态）。
-- 设计上**不操作游戏**：没有任何向 JJ 窗口发送鼠标/键盘事件的代码路径（`pyautogui`/`pynput` 主要用于手动定位器的全局鼠标监听与历史遗留功能，`ManualPositioner` 只监听点击位置，不点击游戏）。
+- 默认**不操作游戏**：未开启自动走子时没有任何向 JJ 窗口发送鼠标/键盘事件的代码路径（`ManualPositioner` 只监听点击位置用于两点定位，不点击游戏）。唯一会向游戏发鼠标事件的是 `chess/auto_player.py`（`pynput` 左键点击，用户开启「自动走子」后才工作；`pyautogui` 剩余用途仅在上游遗留代码里）。
 
 ### 2.2 进程与线程（2026-12-25 23:58 py-spy dump 实测）
 
@@ -84,14 +86,15 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | 文件 | 职责 | 关键入口 / 锚点 |
 |---|---|---|
 | `main.py` | 程序入口；单实例锁（`acquire_instance_lock`，重复启动弹窗退出）、`cv2.setNumThreads(2)`、引擎文件复制、`[startup]` 计时日志、全局线程异常钩子、Qt 启动 | `main()`（约 130 行） |
-| `ui/main_window.py` | 主窗口（约 1560 行）：全部控件、菜单、线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`，启动即拉起 `restart_watchdog.py --pid <pid>`）、手动定位器 `ManualPositioner` | `MainWindow.__init__`（29）、`on_start/on_stop`（459/471）、`check_queue`（555）、`_schedule_auto_restart`（944）、`_start_watchdog`（955）、`_auto_restart(reason)`（985）、`_restore/_save_window_state`、`moveEvent`、`on_exit/closeEvent` |
+| `ui/main_window.py` | 主窗口（约 1350 行，2026-12-28 精简）：中间行「开始」+「自动走子：关/开」（`auto_play_btn`，checkable）；底行「退出」「定位」+ 参数 `−`/数字/`+`（只调 `depth` 1–200）；线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`）、手动两点定位器 `ManualPositioner`、自动走子桥接（`_auto_play_latest_board/_auto_play_board_region/_auto_play_game_titles/_auto_play_notify` 提供依赖，`check_queue` 把 `MOVE_CODE` 交给 `AutoPlayer.submit`） | `MainWindow.__init__`（29）、`on_increase_param/on_decrease_param`（344/356）、`_refresh_auto_play_btn/on_toggle_auto_play`（370/377）、`on_start/on_stop`（401/413）、`check_queue`（484）、`on_reposition`（722）、`_schedule_auto_restart`（752）、`_start_watchdog`（763）、`_auto_restart(reason)`（793）、`on_exit/closeEvent`（909/928）、`ManualPositioner`（991） |
+| `chess/auto_player.py` | **自动走子（2026-12-28 新增，约 600 行）**：`move_to_cells(move, is_red)`（红在下 `(9-sr,sc,9-er,ec)`；黑在下 `(sr,8-sc,er,8-ec)`）、`cell_to_screen(row,col,region,board_coords)`（与 `recognizer.map_grid_centers` 同一线性映射，800×900 画布）、`validate_move_on_board`（起点非空且属于我方、终点非己方棋子）、`board_signature/boards_equal`、`WindowsInputAPI`（ctypes：`WindowFromPoint`/`GetAncestor(GA_ROOT)`/`GetWindowTextW`/`EnumWindows`/`GetForegroundWindow`/`SetForegroundWindow`/`BringWindowToTop`/`AttachThreadInput`，非 Windows `available=False`）、`PynputClicker`、`AutoPlayer`（后台线程 `auto-player`；全部外部依赖可注入便于测试） | `AutoPlayer.submit(move, is_red, board, auto_execute=True)`、`set_enabled/cancel_pending/wait_idle/shutdown`；常量 `CLICK_DELAY_SEC=0.25`、`BETWEEN_CLICKS_SEC=0.12`、`VERIFY_TIMEOUT_SEC=3.0`、`MAX_ATTEMPTS=2`、`ACTIVATE_WAIT_SEC=0.25`；界面短句「自动走子: 无法定位棋盘 / 坐标换算失败 / 游戏窗口不可用 / 鼠标控制器不可用」「自动走子未生效,请检查窗口」；成功日志「自动走子: {move} 已点击执行（第 N 次尝试）」 |
 | `ui/board_display.py` | 助手自己的棋盘绘制（棋子、箭头、动画、皮肤底图切换）；`paintEvent` 在 132 行附近 | `BoardDisplay` |
-| `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却）与**看门狗信号文件**（`restart_request_path` / `write_restart_request` / `clear_restart_request`，`RESTART_REQUEST_FILENAME = restart_request.txt`） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求/信号文件函数 |
+| `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`auto_play`（bool，默认 false，持久化；`analysis_mode` 字段已删）、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却）与**看门狗信号文件**（`restart_request_path` / `write_restart_request` / `clear_restart_request`，`RESTART_REQUEST_FILENAME = restart_request.txt`） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求/信号文件函数 |
 | `chess/board_locator.py` | **最复杂模块（约 1700 行，81 KB）**：窗口查找（Win32/macOS）、DPI 换算、棋盘区域定位、格线/圆盘/Hough 检测、实时区域解析、窗口移动监控 | `find_game_window`（约 250）、`find_window_by_title_windows`（197）、`resolve_current_board_region`（1025）、`_detect_jj_grid`（1071）、`_detect_grid_hough`（1355）、`monitor_window_movement`（1560 附近）、初始定位写 `regions`（993） |
 | `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布，`map_grid_centers`）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理（cv2 掩码 + 1/4 缩略中值背景）、整图奶油色掩码 `_cream_mask` 复用 | `recognize_piece_from_grid`（约 120–430）、`map_grid_centers`、`_cream_mask` / `_disc_center` / `_snap_edge_center`、`_mask_hint_overlay` |
 | `chess/piece_recognizer.py` | ONNX Runtime 封装（16 类，80×80 输入）；**线程限流与关闭自旋的修复点** | `ChessPieceRecognizer.__init__`（8，SessionOptions 在 28–37）、`recognize_batch`（108） |
-| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发 | `start_process_worker`、`process_worker`（694）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`（712）、`result_handler_worker`（734） |
-| `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程、手动刷新（硬重置） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183）、`manually_capture_once`（258） |
+| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发；`_get_engine_move` 在分析所用局面上算中文着法，`MOVE_CODE` 的 `kwargs` 带 `is_red`、`auto_execute=True`、`board_array` 快照供自动走子校验（旧 `request_alternative_move`「变招」已删） | `start_process_worker`、`process_worker`（694 附近）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`、`result_handler_worker` |
+| `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程（手动刷新 `manual_trigger/manually_capture_once` 已于 2026-12-28 删除） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
 | `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调、**`_position` 永远忽略 moves 只发裸 FEN**（根除非法着法致引擎 `CRITICAL ERROR: Illegal move` 退出）、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_position`、`_maybe_request_app_restart`、`resolve_go_command`、`get_bestmove` |
 | `chess/history.py` | 走子历史与 FEN 锚点（中断恢复） | `MoveHistory` |
@@ -103,14 +106,14 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希（`compute_image_hash`：numpy 输入走 cv2 快速 dHash，PIL 输入走 imagehash）、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
 | `tools/single_instance.py` | 单实例锁：Windows 命名 mutex（进程退出/崩溃自动释放），其它平台临时锁文件；`SingleInstanceLock`、`acquire_instance_lock` / `release_instance_lock`、`show_already_running_message` | `SingleInstanceLock.acquire/release` |
 | `tools/restart_watchdog.py` | 独立看门狗进程（新增）：0.4 s 轮询 `restart_request.txt`；收到请求 → 等旧助手退出（最多 8 s，超时强杀）→ 删请求 → `spawn_new_app`（venv `pythonw`/`python` 交替、最多 4 次、每次观察 1.5 s，输出写 `logs/app_spawn.log`）→ 退出；无请求且助手消失即退出。日志 `%APPDATA%\ChessHelper\logs\watchdog.log` | `run_watchdog`、`spawn_new_app`、`_spawn_once`、`_python_candidates`、`is_process_alive/terminate_process` |
-| `tests/` | 纯逻辑单元测试（unittest，**59 项**，离线 <1 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁、**自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves** | `python -m unittest discover -s tests -t . -v` |
+| `tests/` | 纯逻辑单元测试（unittest，**78 项**，离线约 1–2 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁、自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves、**自动走子 19 项**（`test_auto_player.py`：着法→格→屏幕坐标、合法性校验、禁用/非 auto_execute 拒绝、非运行态拒绝、成功点击序列与光标复位、重复推荐去重、局面过期放弃、被遮挡放弃、后台窗口激活后点击、无效时重试两次并通知、关闭后停止点击） | `python -m unittest discover -s tests -t . -v` |
 | `.github/workflows/ci.yml` | GitHub Actions：Windows runner 上 py_compile + 单元测试（仅装测试所需轻量依赖） | — |
-| `tools/log_config.py` / `log_viewer.py` | 日志器封装 / 日志查看 UI | — |
-| `themes/` | `dark.qss` / `light.qss` / `theme_manager.py` | — |
+| `tools/log_config.py` | 日志器封装（`log_viewer.py` 无引用，2026-12-28 删除） | — |
+| `themes/` | `dark.qss` / `light.qss` / `theme_manager.py`（`toggle_theme()` 已删；界面无换肤入口，改主题只能改配置 `theme`） | — |
 | `json/game_config.json` | 主配置（见 [`CONFIG.md`](./CONFIG.md)） | — |
 | `models/` | JJ/TT ONNX 模型与类别映射 | — |
 | `Pikafish/src/` | 引擎 exe + nnue（**不入库**，需自备，见 CONFIG §6） | — |
-| `retrain/work/` | 棋子模型微调的全部脚本、诊断脚本、训练笔记 `NOTES.md`（代码/标注/笔记入库，二进制与截图忽略） | 见 §8 |
+| `retrain/work/` | 棋子模型训练主流程脚本 + 训练笔记 `NOTES.md` + `eval_report.json`（诊断脚本/中间 onnx/截图已于 2026-12-28 清理，可从提交 `1c0a3b7` 找回） | 见 §8 |
 | `demo.gif` / `demo_2.gif` | README 演示动图 | — |
 | `启动助手.bat` | 用户日常启动入口：设 `PYTHONPATH` 后用 `.venv` python 跑 `app\main.py`（带控制台窗口） | — |
 
@@ -161,17 +164,18 @@ Get-Content D:\Doubao\chess-helper-app\gui_err.log -Tail 40
 
 需要 DEBUG 文件日志：把 `app/json/log_config.json` 的 `log_level` 改成 `DEBUG` 后重启。
 
-### 4.4 窗口与屏幕诊断（DPI-aware 脚本已随仓库提供）
+### 4.4 窗口与屏幕诊断（诊断脚本已清理，按需从 git 历史取回）
+
+2026-12-28 清理把 `retrain/work/` 里的诊断脚本（`enum_win2.py`、`screen_dpi.py`、`inspect_styles.py`、`bring_front.py`、`diag_*.py` 等 49 个）删除了，提交 `1c0a3b7` 里仍在。需要时按需恢复：
 
 ```powershell
-# 枚举所有可见窗口：标题 / hwnd / 物理矩形（脚本内部设 PerMonitorV2 DPI 感知）
-.\.venv\Scripts\python.exe retrain\work\enum_win2.py
-
-# 截取当前物理全屏到 retrain\work\screen_phys.png，并打印物理分辨率与 workarea
-.\.venv\Scripts\python.exe retrain\work\screen_dpi.py
+# 恢复窗口枚举 / 物理全屏截图脚本（DPI-aware）
+git checkout 1c0a3b7 -- retrain\work\enum_win2.py retrain\work\screen_dpi.py
+.\.venv\Scripts\python.exe retrain\work\enum_win2.py    # 标题 / hwnd / 物理矩形
+.\.venv\Scripts\python.exe retrain\work\screen_dpi.py   # 截全屏到 retrain\work\screen_phys.png
 ```
 
-其它可复用脚本（均在 `retrain/work/`，已入库）：`inspect_styles.py`（窗口扩展样式/Z 序，排查 topmost/透明点击穿透）、`diag_cp_confusion.py`（炮/卒混淆诊断）、`bring_front.py`（把助手窗口前置，轻量 Win32）、`probe.py`（格线 xs/ys 与网格叠加图）。
+`retrain/work/` 目前保留：`NOTES.md`、`eval_report.json`、`collect.py`、`extract_offline.py`、`make_labels.py`、`train.py`、`eval_detail.py`、`accept_live.py`、`check_markers.py`、`parity_check.py`、`probe.py`（格线 xs/ys 与网格叠加图）、`replay_grid.py`、`zoom_sheet.py`、`zoom_win.py`。
 
 ### 4.5 CPU / 卡顿采样（py-spy 已装在 `.venv`）
 
@@ -194,7 +198,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ```powershell
 .\.venv\Scripts\python.exe -m py_compile app\main.py app\ui\main_window.py app\chess\context.py `
-  app\chess\piece_recognizer.py app\chess\board_locator.py app\chess\recognizer.py
+  app\chess\piece_recognizer.py app\chess\board_locator.py app\chess\recognizer.py `
+  app\chess\auto_player.py app\chess\processor.py
 ```
 
 ### 4.7 验证自动重启（慎用，会真的换进程）
@@ -227,7 +232,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 裁剪区按 9 列 × 10 行切格，格心由 `board_coords`（800×900 归一化）线性映射；每格 resize 到 80×80、BGR→RGB、除以 255、NCHW，批量送 ONNX。
 - 模型 16 类：小写黑方 `a b c k n p r`、大写红方 `A B C K N P R`，`-` 空点、`.` 提示标记点（映射表见 CONFIG §7）。
 - 后处理包含：空点/标记点特殊处理、多帧/多候选置信度投票（0.65 阈值）、圆盘存在性与空点升降级、合法棋子约束、`_mask_hint_overlay`（屏蔽游戏自身高亮/提示遮罩造成的误判）等。
-- JJ 当前模型是 2026-12 微调版 `app/models/jj_piece_model.onnx`（9,089,105 字节；237 标注样本 + 783 负样本，留出 236/237）；原始模型备份在本地 `retrain/backup/`（未入库）。TT 仍是原始模型。
+- JJ 当前模型是 2026-12 微调版 `app/models/jj_piece_model.onnx`（9,089,105 字节；237 标注样本 + 783 负样本，留出 236/237）；原 `retrain/backup/` 旧模型备份与 `retrain/work/` 中间 onnx 已于 2026-12-28 清理（需回滚时见上游仓库/训练笔记重训）。TT 仍是原始模型。
 - 性能相关：ONNX Runtime SessionOptions 固定 `intra_op_num_threads=2`、`inter_op_num_threads=1`、关闭 intra/inter 自旋（`piece_recognizer.py:28-37`）；`app/main.py` 开头 `cv2.setNumThreads(2)`。原因见 §6。
 
 ### 5.4 轮次、结算与引擎
@@ -238,7 +243,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 5.5 助手窗口几何与持久化（2026-12-21 修复）
 
-- `MainWindow.__init__` 用 `screen.availableGeometry().intersected(screen.geometry())` 计算可用区；默认客户区约 404×641 逻辑像素（外框约 418×677），`setMinimumSize(380,460)`，**不再 `setFixedSize`**，可自由拖边缩放；棋盘区 Expanding、stretch=1。
+- `MainWindow.__init__` 用 `screen.availableGeometry().intersected(screen.geometry())` 计算可用区；默认客户区约 404×641 逻辑像素（精简按钮后 2026-12-28 冒烟实测窗口约 408×646），`setMinimumSize(380,460)`，**不再 `fixedSize`**，可自由拖边缩放；棋盘区 Expanding、stretch=1。
 - 位置/大小存 `%APPDATA%\ChessHelper\window_state.json`（Qt `saveGeometry()` base64），启动恢复、关闭/退出保存；`_clamp_to_screen()` 保证至少 100 px 留在屏内；`moveEvent` 中把窗口顶部钳到可用区顶部，防止标题栏钻到 topmost 顶栏下面再也点不到。
 
 ### 5.6 定时清理重启（2026-12-21 新增）
@@ -249,6 +254,22 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   2. 拉起失败只打印异常、不退出旧进程；
   3. 成功则 `on_exit()`（停线程、退引擎、存窗口状态与配置、`QApplication.quit()`）。
 - 设计目的：长时间连续运行后内存/线程/句柄上涨，用周期换进程做「软清理」。30 分钟间隔曾用 0.4 分钟实测成功（2026-12-21 00:16）。
+
+### 5.7 自动走子模式（2026-12-28 新增，默认关闭）
+
+- **开关**：主窗口中间行「自动走子：关/开」按钮（`auto_play_btn`，checkable，`setObjectName("secondary")`），状态存 `context.auto_play`（`%APPDATA%\ChessHelper\game_config.json` 的 `auto_play`，默认 `false`，重启保留）。切换时顶部显示短句「自动走子已开启」/「自动走子已关闭」并写日志；关闭立即 `cancel_pending()`。
+- **触发链路**：`processor._get_engine_move` 发布 `MessageType.MOVE_CODE`（`kwargs` 含 `is_red`、`auto_execute=True`、`board_array` 快照）→ `MainWindow.check_queue` 刷新箭头后调 `self.auto_player.submit(move, is_red, expected_board or self._latest_board_array, auto_execute)`。
+- **`AutoPlayer.submit` 闸门**（任一不满足即返回 `False`，不产生点击）：`enabled`（用户开关）→ `_is_active()`（`MainWindow.is_running`）→ `auto_execute` 为真 → `validate_move_on_board`（起点非空、起点属于走子方、终点非己方棋子）→ 签名 `(board_signature(board), move, is_red)` 不等于 `_last_sig`（已成功执行过的推荐）也不等于 `_pending.signature`（排队中的同一推荐）。
+- **后台线程 `auto-player` 的 `_handle_job`**：
+  1. 等 `CLICK_DELAY_SEC=0.25 s`（让画面/识别/UI 稳定）；
+  2. 每次尝试开头做局面校验：`board_provider()` 取当前识别局面，`boards_equal(current, job.board)` 不一致 → 日志「自动走子放弃: 推荐 … 已过期（局面已变化）」并放弃（用户手走了、对手走了、识别抖动都属此类）；
+  3. 坐标：`region = _auto_play_board_region()`（优先 `capture_manager.board_locator.resolve_current_board_region()`，否则 `platform_detector` 当前窗口），`board_coords = context.board_coords`，`cell_to_screen` 换算两个点；region 缺失/坐标表不足 9×10 → 提示「自动走子: 无法定位棋盘」或「自动走子: 坐标换算失败」；
+  4. `_ensure_target_visible((src, dst))`：`WindowsInputAPI` 可用且游戏标题非空时，先查 `foreground_title()` 与两点处最上层根窗口标题 `window_title_at`，都必须是游戏标题（`platform_detector.game_titles[platform]`：JJ=`["JJ象棋"]`、TT=`["天天象棋"]`，忽略大小写/首尾空格）才算通过；否则 `find_windows(titles)` + `activate_window(hwnd)`（`SW_RESTORE/SW_SHOW`→`SetForegroundWindow`，失败用 `AttachThreadInput` 借前台线程重试），等 `ACTIVATE_WAIT_SEC=0.25 s` 后复查；仍不通过 → 提示「自动走子: 游戏窗口不可用」。非 Windows 或标题表为空时直接放行；
+  5. 取 `PynputClicker`（懒创建；失败提示「自动走子: 鼠标控制器不可用」）；记录 `get_position()` 原位 → 移动到起点、`MOVE_SETTLE_SEC=0.06 s`、按下、`CLICK_HOLD_SEC=0.04 s`、抬起 → `BETWEEN_CLICKS_SEC=0.12 s` → 同法点终点 → `RESTORE_DELAY_SEC=0.25 s` → 光标移回原位（`finally` 再保险移回一次）；
+  6. `_wait_for_board_change(old_board)`：每 `VERIFY_INTERVAL_SEC=0.1 s` 查 `board_provider()`，`VERIFY_TIMEOUT_SEC=3.0 s` 内局面与点击前不同即成功 → `_last_sig = signature`、日志「自动走子: {move} 已点击执行（第 N 次尝试）」；否则「自动走子: 点击 {move} 后棋盘未变化（第 N 次尝试）」并按当前局面重新校验后重试，最多 `MAX_ATTEMPTS=2` 次；仍不行 → 提示「自动走子未生效,请检查窗口」。
+- **退出/停止**：`on_stop` 调 `cancel_pending()`；`on_exit`/`closeEvent` 调 `shutdown()`（置 `_shutdown`、清队列、`join(1.5)`）；正在点击的那一次最多在下一轮校验退出。
+- **失败提示**：界面顶部走 `message_bus.publish(Message(MessageType.STATUS, 短句))`（`update_text` 是 18pt 大字，放不下长句，故 `_fail(text, ui_text)` 日志写长句、界面用短句）；所有关键事件用 `app.tools.log_config.get_logger("app.chess.auto_player")` 写 INFO 日志、同时 `print`。
+- **局限**：① 假定游戏是「点起点→点终点」；若只认拖拽需改 `_click` 序列；② 游戏窗口标题必须是平台标题之一，被微信合并成「微信」时 `blocked()` 恒为真且 `find_windows` 找不到 → 跳过并提示（与 §5.2 的识别打分兜底不同，自动走子不做「微信」泛标题匹配）；③ 点击期间鼠标会被移走再放回，期间不要抢鼠标。
 
 ---
 
@@ -360,6 +381,29 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 测试：`tests/test_watchdog.py`（看门狗 5 项 + 拉起重试 4 项 + `_position` 2 项）+ `tests/test_app_restart.py`（10 项）；`unittest` 共 **59 项通过**。
 - 端到端验证（工具会话内）：启动助手 → 写请求 → `watchdog.log` 出现 `spawned app alive: pid=15788`、`watchdog exit: restarted` → 新实例日志 `[startup] 单实例锁已获取`、`start attempt 1`、`Analysis Done`。**交付用户的实例目前不在运行（工具启动无法持久），请用户双击桌面「象棋助手」启动。**
 
+### 6.4 2026-12-28 深夜：清理没用的内容 + 「自动走子」模式 + 界面精简（工作区待提交）
+
+用户要求「这个软件上有些没用的可以删了，还有可以再弄个新模式，就是自己下，不需要我下了，自己点」，并在询问里选了全部清理范围（调试残留、废弃旧代码/资源、界面按钮/菜单、重训中间文件、从没用过的按钮和功能）。
+
+**清理（共删约 1174 个文件 / 116.4 MB；其中被 gitignore 的未入库文件不进提交）**
+- 仓库根调试残留（`.gitignore` 已忽略）：`gui_*.log`、`gui_err*.log`、`gui_out*.log`、`cell_*.png`、`live_*.png`、`region_look.png`、`win_now.png`、`diag_left.py`（清理脚本跑时已不存在，合计 0 个）。
+- `retrain/review/*.png` 1062 张旧标注截图（保留 `labels.json`、`manifest.json`）；整个 `retrain/backup/`（旧模型/类别映射备份与 `RESTORE.md`）；`retrain/work/` 除保留清单外全部（49+ 个 `diag_*.py`、`finetuned*.onnx(.data)`、`orig_before_finetune*.onnx`、`profile.txt`、截图、`winlist.txt`、`enum_win*.py` 等）。`retrain/` 由 117.2 MB 降到 **385 KB**。
+- 项目内所有 `__pycache__`。
+- 无引用资源/模块：`app/icon-chinachess.icns`（macOS 专用）、`app/images/pulldown_arrow.png`、`app/images/pulldown_arrow_black.png`、`app/tools/log_viewer.py`。
+- 死代码：`processor.request_alternative_move()`（变招）、`board_display.BoardCanvas.next_board()` / `BoardDisplay.next_board()`、`screenshot.manual_trigger` / `manually_capture_once()`、`theme_manager.toggle_theme()`、`context.get_log_info()` 与 `analysis_mode` 字段/读写、`MainWindow` 里的 `show_settings_menu/toggle_continuous/toggle_timer/on_manual_capture/on_change_move/show_param_menu/on_param_selected/show_board_menu/on_change_board_bg/on_change_theme/_refresh_side_actions/on_side_selected/update_icons/show_game_menu/on_game_selected`、`ManualPositioner.start_positioning` 里的 `update_icons()` 调用。
+
+**界面精简（`ui/main_window.py` 约 1558 → 1350 行）**
+- 中间行：`开始`（`start_btn`，stretch 2）+ `自动走子：关/开`（`auto_play_btn`，checkable，objectName `secondary`）。
+- 底行：`退出`、`定位`（`reposition_btn`，两点手动定位）、参数 `−`/`param_label`/`+`（只调 `depth` 1–200，并把 `goParam` 强制为 `depth`；tooltip 由 `describe_engine_budget` 显示实际计时）。
+- 删掉的控件/菜单：棋盘皮肤按钮与菜单、换边（侧锁）菜单、设置菜单（连续/定时/参数模式）、`manual_refresh`、`变招` 等；`__init__` 读到 `goParam != "depth"` 会自动改回 `depth` 并保存。
+- 配置：`app/json/game_config.json` 去掉 `analysis_mode`，新增 `"auto_play": false`；`board_index/theme/side_lock` 无 UI 入口但保留兜底生效（见 CONFIG.md）。旧运行时配置里的 `analysis_mode` 被忽略，下次保存自然消失。
+
+**自动走子**：实现与参数见 §5.7；`tests/test_auto_player.py` 19 项。
+- 验证 1：`py_compile` 关键文件全部通过；`python -m unittest discover -s tests -t .` **78 项 OK**。
+- 验证 2（离屏 UI 冒烟，`APPDATA` 指向临时目录）：中间行两按钮、底行三组控件正常；点「自动走子」后按钮文字变「自动走子：开」、顶层显示「自动走子已开启」、运行时配置写入 `auto_play: true` 且无 `analysis_mode`、参数标签 `20` 与 tooltip「depth 20 → 实际计时 3.0 秒（2–8 秒）」、窗口约 408×646。
+- 验证 3（真实鼠标点击端到端，合成窗口）：临时 PySide6 窗口贴棋盘纹理 + 标题「JJ象棋」，放在物理 (601,280)–(1255,1079)，把 `cell_to_screen` 结果注入 `AutoPlayer`，真实 `pynput` 点击后窗口收到的两次 `mousePressEvent` 物理坐标 `(1112,853)`、`(928,853)` 与预期完全一致，棋盘变化被识别，`_fail` 未触发，`SELFTEST PASS`。**注意**：只验证了合成窗口上的点击与校验链路，未在真实 JJ 对局里实测（工具启动的实例不能持久，且不应替用户打真实对局）；首版失败原因是测试脚本在 Qt 主线程 `time.sleep` + 阻塞 `wait_idle` 卡住事件循环，改成非阻塞定时器轮询后通过。
+- 局限：见 §5.7 末段与 §7 第 18 条。
+
 ---
 
 ## 7. 已知问题、限制与坑（按优先级）
@@ -369,25 +413,26 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 3. **窗口标题**：JJ 小程序窗口标题应为「JJ象棋」；若微信把窗口合并成「微信」标题，靠打分兜底，但最好让 JJ 小程序窗口独立可见（不要最小化到托盘；最小化时 `GetWindowRect` 可能给负坐标/零尺寸）。
 4. **坐标与本机环境强绑定**：`regions.board`、头像区是本机物理像素；换分辨率/缩放/显示器、JJ 窗口布局大改后，依赖实时自标定，失败则手动定位。`game_config.json` 里的校准值不要当成跨机器通用常量。
 5. **置顶悬浮窗遮挡**：OEM 工具栏、桌面停靠栏、输入法/聊天弹窗等 topmost 窗口可能盖住助手或 JJ 窗口；助手只钳制自己的顶部位置，不能替用户关闭其它悬浮窗。
-6. **皮肤泛化**：格线检测对装饰性强的皮肤（绿皮、木纹深红皮）曾出问题，已有 Hough/经验带/圆盘仲裁多重兜底，但新皮肤仍可能需要 `retrain/work/` 下脚本诊断或补训练数据；棋子模型对未见皮肤边缘裁切样本可能误分类。
-7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。主题、模式、皮肤索引、侧锁、重启间隔、引擎参数、定位区域都会触发 `save_config()`（原子写运行时文件）。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
+6. **皮肤泛化**：格线检测对装饰性强的皮肤（绿皮、木纹深红皮）曾出问题，已有 Hough/经验带/圆盘仲裁多重兜底，但新皮肤仍可能需要补训练数据（`retrain/review/*.png` 旧截图与 `retrain/work/` 诊断脚本已于 2026-12-28 清理，重新采集用 `collect.py`，诊断脚本从提交 `1c0a3b7` 取回）；棋子模型对未见皮肤边缘裁切样本可能误分类。
+7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。目前会触发 `save_config()` 的：`auto_play`（自动走子开关）、`engine_params`（± 调 depth）、`auto_restart_minutes`、手动定位写入的 `regions`；`theme/board_index/side_lock` 已无 UI 入口但手改仍生效。`analysis_mode` 已移除。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
 8. **日志位置反直觉**：Windows 上文件日志在 `C:\Users\<用户>\Library\Logs\chess-helper-app\`（代码用 `~/Library/Logs`，沿用 macOS 路径习惯），不在 `%APPDATA%`。
 9. **DEBUG 不可见**：大量诊断是 `print`，不进日志文件；必须用重定向方式启动才能看到 `[continuous] region=`、`[DEBUG_GRID]`、`定时清理重启` 等。
 10. **引擎参数语义**：depth 模式实际被换算成 2–8 s 时间预算（§6.3，depth 20 = 3 s），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
 11. **自动重启的调试干扰**：30 分钟后进程会被替换；长时间 py-spy/复现实验时先把 `auto_restart_minutes` 设 0。自动重启的新进程没有重定向 stdout（detached），其 print 不落 `gui_out.log`。
 12. **引擎/子进程「秒退」（exit code=5）**：2026-12-28 23:40 查明为 **WorkBuddy 工具沙盒假象**（§6.3.2）：从工具命令启动的进程树在命令结束后 spawn 任何子进程都 `exit=5`（ACCESS_DENIED）；用户桌面启动的实例历史 0 次、不受影响。**留给用户用的实例必须让用户双击桌面图标启动**。代码侧仍保留三层防护：`_position` 只发裸 FEN（根除非法着法崩溃）、`start()` 3 次重试、`_maybe_request_app_restart` 连续 2 次失败（且曾成功过）→ 看门狗重启助手（60 s 冷却，§6.3.2）。日志关键字：「请求自动重启助手进程」「引擎无法恢复（…），自动重启助手」「自动重启(…)：已通知看门狗」「`watchdog.log` spawned app alive/exited early/exit=5」。
-12. **共享 conda 环境**：`.venv` 的 base 是 `D:\miniconda\envs\myenv`；不要卸载/升级该环境里的包，也不要删除它。依赖安装优先装进 `.venv`（`.\.venv\Scripts\python.exe -m pip install ...`）。
-13. **网络/GitHub**：2026-12-26 00:0x 实测 `git ls-remote` 首次耗时约 1–2 分钟但成功（直连，未配置 git 代理；本机有 v2rayN 监听 127.0.0.1:10808，**不要替用户改 v2rayN**）。push 若长时间无响应，先让用户确认代理/网络，最多重试 1–2 次；不要反复强杀 git 进程。
-14. **仓库体积**：`.git` 约 146 MB（历史中含较大二进制对象），`.venv` 约 1.4 GB、`retrain/` 约 117 MB、`app/Pikafish` 约 55 MB，均不入库；clone 后需自备引擎（CONFIG §6）。
-15. **未使用/遗留代码**：`Flask`、`pyautogui`、`pynput`、`simulation.py`、`marker_detector.py` 等部分为上游遗留或特定功能使用，改动前先确认调用链；`requirements.txt` 是上游 macOS 版（含 pyobjc，且 numpy 钉在 1.24.3，与本机实际 2.2.6 不符），Windows 以 `requirements-windows.txt` + `requirements-windows-lock.txt` 为准。
-16. **远端分支 `ui-MatteRetro`**（`970be60`）是另一条 UI 分支，与 `main` 不同步；除非用户明确要求，不要合并或推送它。
+13. **共享 conda 环境**：`.venv` 的 base 是 `D:\miniconda\envs\myenv`；不要卸载/升级该环境里的包，也不要删除它。依赖安装优先装进 `.venv`（`.\.venv\Scripts\python.exe -m pip install ...`）。
+14. **网络/GitHub**：2026-12-26 00:0x 实测 `git ls-remote` 首次耗时约 1–2 分钟但成功（直连，未配置 git 代理；本机有 v2rayN 监听 127.0.0.1:10808，**不要替用户改 v2rayN**）。push 若长时间无响应，先让用户确认代理/网络，最多重试 1–2 次；不要反复强杀 git 进程。
+15. **仓库体积**：`.git` 约 150 MB（历史中含较大二进制对象），`.venv` 约 1.4 GB、`retrain/` 清理后约 **385 KB**、`app/Pikafish` 约 55 MB，均不入库；clone 后需自备引擎（CONFIG §6）。
+16. **未使用/遗留代码**：`Flask`、`pyautogui`、`simulation.py`、`marker_detector.py` 等部分为上游遗留或特定功能使用，改动前先确认调用链（2026-12-28 已删 `log_viewer.py`、`pulldown_arrow*.png`、`icon-chinachess.icns`、`request_alternative_move`、`next_board`、`toggle_theme`、`manually_capture_once`、`analysis_mode` 等；`pynput` 现在被 `auto_player.py` 使用）；`requirements.txt` 是上游 macOS 版（含 pyobjc，且 numpy 钉在 1.24.3，与本机实际 2.2.6 不符），Windows 以 `requirements-windows.txt` + `requirements-windows-lock.txt` 为准。
+17. **远端分支 `ui-MatteRetro`**（`970be60`）是另一条 UI 分支，与 `main` 不同步；除非用户明确要求，不要合并或推送它。
+18. **自动走子的限制**：① 只用系统鼠标左键「先点起点、再点终点」，若游戏只接受拖拽需改 `AutoPlayer._click`；② 只认平台标题（`JJ象棋`/`天天象棋`），微信窗口标题合并成「微信」或游戏窗口不在前台/被遮挡时会被跳过并提示「自动走子: 游戏窗口不可用」；③ 局面与推荐时不一致就放弃（不会替用户「纠错」），所以用户手动走子后不会重复落子；④ 点击后 3 s 内棋盘画面必须变化才算成功，识别卡顿/界面动画过长会触发重试或提示「自动走子未生效,请检查窗口」；⑤ 开启自动走子等于让程序操作游戏，是否违反游戏/平台规则由用户自行判断，默认关闭。
 
 ---
 
 ## 8. 模型训练资产（`retrain/`，本地为主）
 
-- 目录策略（2026-12-26 调整）：`retrain/**` 中**代码、笔记、标注 JSON、txt 入库**（`work/*.py`、`work/NOTES.md`、`review/labels.json`、`review/manifest.json`、`backup/RESTORE.md`、类别映射等）；**二进制与截图不入库**（`*.onnx`、`*.onnx.data`、`*.png`、`*.jpg`、`profile.txt` 等仍被忽略）。
-- 训练流程（详见 `retrain/work/NOTES.md`）：`collect.py` 采集（`COL_FRAMES` 环境变量控制帧数）→ `extract_offline.py` 切 9×10 格 → `make_labels.py` 生成标注 → 人工标注 `review/labels.json` → `train.py` head-only 微调并导出 → `eval_detail.py` 对比 → A/B 验证后替换 `app/models/jj_piece_model.onnx`；回滚用 `retrain/backup/`。
+- 目录策略（2026-12-28 清理后）：`retrain/work/` 只保留训练主流程脚本与笔记（`NOTES.md`、`eval_report.json`、`collect.py`、`extract_offline.py`、`make_labels.py`、`train.py`、`eval_detail.py`、`accept_live.py`、`check_markers.py`、`parity_check.py`、`probe.py`、`replay_grid.py`、`zoom_sheet.py`、`zoom_win.py`）；`retrain/review/labels.json`、`manifest.json` 保留，`review/*.png`（1062 张）与整个 `retrain/backup/` 已删；49 个诊断脚本（`enum_win2.py`、`screen_dpi.py`、`bring_front.py`、`inspect_styles.py`、`diag_*.py` 等）已删，需要时 `git checkout 1c0a3b7 -- retrain/work/<file>` 取回。二进制与截图仍不入库。
+- 训练流程（详见 `retrain/work/NOTES.md`）：`collect.py` 采集（`COL_FRAMES` 环境变量控制帧数）→ `extract_offline.py` 切 9×10 格 → `make_labels.py` 生成标注 → 人工标注 `review/labels.json` → `train.py` head-only 微调并导出 → `eval_detail.py` 对比 → A/B 验证后替换 `app/models/jj_piece_model.onnx`。回滚：备份目录已删，需要时重新采集/重训或从上游仓库取原始模型。
 - 已知导出坑：`torch.onnx.export` 会写外部 `*.onnx.data`，需用 `onnx.load(..., load_external_data=True)` 后 `save_as_external_data=False` 重存为单文件；`onnx2torch` 要传已加载的 `ModelProto`（避免 Windows 临时文件 PermissionError）。
 - 训练依赖 `torch==2.14.1+cpu`、`torchvision`、`onnx2torch`、`onnxscript`、`scipy` 等已在 `.venv` 中（见锁文件），但**运行助手不需要 torch**（运行时只用 onnxruntime）。
 
@@ -409,7 +454,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 9.2 调整引擎强度
 
-- UI：参数菜单切换 depth/movetime 并用加减按钮；或退出后改 `game_config.json` 的 `engine_params`。
+- UI：底行 `−`/`+` 只调 `depth`（1–200，悬停看实际计时）；`movetime` 需退出后改 `game_config.json` 的 `engine_params`（`goParam` 设 `movetime`，但注意 `MainWindow.__init__` 会在启动时把非 `depth` 的 `goParam` 强制改回 `depth` 并保存——要固定用 movetime 需连这段逻辑一起改）。
 - 注意 depth→时间预算换算（§5.4）；要固定长思考用 movetime（如 `20000` = 20 秒）。
 
 ### 9.3 调整自动重启间隔 / 关闭
@@ -419,14 +464,14 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 ### 9.4 更换/回滚棋子模型
 
 - 替换 `app/models/jj_piece_model.onnx`（保持文件名与输入 80×80、16 类输出一致），映射改 `jj_piece_map.json`。
-- 回滚：本地 `retrain/backup/jj_piece_model.onnx`（旧原始模型，8,950,257 字节）；微调版备份在 `retrain/work/orig_before_finetune_*.onnx`、`model_copy.onnx`。
+- 回滚：`retrain/backup/` 与 `retrain/work/orig_before_finetune_*.onnx` 已于 2026-12-28 删除；需要旧模型时从上游仓库/历史版本获取或重训。替换前务必先另行备份当前 `app/models/jj_piece_model.onnx`。
 - 替换后必须在多皮肤、多局面（开局/中局/残局、炮卒兵砲、边缘列）实测，不要只看离线准确率。
 
 ### 9.5 窗口又被挡住 / 位置错乱
 
 - 删除 `%APPDATA%\ChessHelper\window_state.json` 后重启，恢复默认位置；
-- 或用 `retrain/work/bring_front.py` 前置助手窗口（Win32，不移动鼠标）；
-- 若顶部/底部有新的 topmost 悬浮栏，检查 `inspect_styles.py` 输出的 exstyle/Z 序，并更新 `MainWindow.__init__` 的可用区计算（当前依赖 Qt `availableGeometry()`，通常能自动适配）。
+- 或用 Win32 `SetWindowPos(HWND_TOPMOST)` 把助手窗口前置（`bring_front.py`/`inspect_styles.py` 已删，`git checkout 1c0a3b7 -- retrain/work/bring_front.py` 可取回）；
+- 若顶部/底部有新的 topmost 悬浮栏，检查窗口 exstyle/Z 序（`inspect_styles.py` 同上取回），并更新 `MainWindow.__init__` 的可用区计算（当前依赖 Qt `availableGeometry()`，通常能自动适配）。
 
 ### 9.6 查看助手是否真的在工作
 
@@ -446,8 +491,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [ ] 窗口状态按显示器/分辨率分键保存，换屏不串位。
 
 **识别 / 棋力**
-- [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，38 项）；FEN 校验、配置合并等也覆盖。
+- [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-28 深夜扩到 **78 项**，含自动走子 19 项）；FEN 校验、配置合并等也覆盖。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，实际按 3 秒限时（12-28 23:00 由 8 秒调低，§6.3），参数悬停 tooltip 说明实际耗时。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -457,6 +502,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [x] `requirements-windows.txt` 的 numpy 对齐为 2.2.6；`requirements.txt` 上游 macOS 版保留作参考，跨平台说明待补。
 - [ ] 确认 `ui-MatteRetro` 分支去留；如需合并，先与 `main` 做差异评审。
 - [ ] 若用户要求把 `retrain/` 数据集/模型二进制也上 GitHub，需先用 Git LFS 或 Release 附件，并确认无版权/隐私问题（截图可能含微信头像/昵称）。
+- [ ] **自动走子实局验证**（需用户自己双击桌面启动并在真实 JJ 对局里开启）：确认 JJ 接受「点起点→点终点」两次左键（如只认拖拽改 `AutoPlayer._click`）；确认微信小窗口模式下标题是否仍为「JJ象棋」（被合并为「微信」时需放宽 `_auto_play_game_titles` 并重新评估遮挡判定）；把实测日志补进 §6.4。
+- [x] 清理没用的内容（2026-12-28 深夜，§6.4）：调试残留、死代码、无引用资源、重训中间文件、从没用过的按钮/菜单。
+- [ ] 可选：把 `auto_play` 加进 `docs/CONFIG.md` 示例截图/说明之外的用户手册（目前 CONFIG 已有字段说明）；评估是否需要在自动走子时同时禁用「手动」复盘箭头。
 
 ---
 
@@ -489,6 +537,16 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 验证：`python -m py_compile` 全部通过；`python -m unittest discover -s tests -t . -v` 38 项通过；重定向冒烟启动成功（`[startup] 主窗口已显示: 1997 ms`，无 Traceback，随后按进程名停止）。
 - 推送时仍用 12-26 记录的 SOCKS5 单命令代理方式；推完请把本节改为已推送并补 commit SHA/结果。
 
+### 2026-12-28 深夜：清理 + 自动走子 + 界面精简（**工作区，尚未提交**）
+
+- 基线提交：`1c0a3b7` `fix(engine): bare-FEN position to stop Pikafish crashes; watchdog-driven real restart`（`main` 领先 `origin/main` 4 个提交：`38fe09c`、`7f0164e`、`86b08ea`、`1c0a3b7`）。
+- 待提交内容：
+  - 新增 `app/chess/auto_player.py`、`tests/test_auto_player.py`（19 项）；
+  - 修改 `app/chess/context.py`（删 `analysis_mode`/`get_log_info`，加 `auto_play`）、`app/chess/processor.py`（`MOVE_CODE` 带 `auto_execute`/`board_array`，删 `request_alternative_move`）、`app/chess/screenshot.py`（删手动刷新）、`app/ui/board_display.py`（删 `next_board`）、`app/themes/theme_manager.py`（删 `toggle_theme`）、`app/ui/main_window.py`（精简控件/菜单 + 自动走子桥接）、`app/json/game_config.json`（`analysis_mode`→`auto_play`）、`README.md`、`docs/CONFIG.md`、`docs/AI_HANDOFF.md`；
+  - 删除约 54 个已跟踪文件：`retrain/backup/*`（3 个文本）、`retrain/work/` 49 个诊断脚本/文本、`app/tools/log_viewer.py`、`app/icon-chinachess.icns`、`app/images/pulldown_arrow*.png`；另有 1062 张被忽略的 `retrain/review/*.png`、中间 onnx 与 `__pycache__` 只在磁盘删除。
+- 验证：`py_compile` 通过；`unittest` 78 项 OK；离屏 UI 冒烟通过；合成窗口真实鼠标点击自测 `SELFTEST PASS`。
+- 推送：未执行（用户长期要求不自动 push）；要推时按上面的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
+
 ---
 
 ## 12. 关键路径与易变 ID 速查
@@ -503,7 +561,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 单元测试：`D:\Doubao\chess-helper-app\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v`（在仓库根运行）
 - 引擎：`D:\Doubao\chess-helper-app\app\Pikafish\src\pikafish.exe`（+ `pikafish.nnue`）；运行副本 `%APPDATA%\ChessHelper\Pikafish\`
 - 调试缓存：`C:\Users\31118\AppData\Local\ChessHelper\Cache\`
-- 诊断截图：`D:\Doubao\chess-helper-app\retrain\work\screen_phys.png`
+- 诊断截图：`D:\Doubao\chess-helper-app\retrain\work\screen_phys.png`（`screen_dpi.py` 已删，按 §4.4 从 `1c0a3b7` 取回）
+- 自动走子相关日志关键字：`自动走子`（成功「自动走子: {move} 已点击执行」、失败「自动走子: 游戏窗口不可用」等；文件日志 `%USERPROFILE%\Library\Logs\chess-helper-app\chess_helper_YYYYMMDD.log` 与 stdout 都有）
 
 **易变 ID（仅作 2026-12-25 23:58 当时快照，禁止当常量复用）**
 
