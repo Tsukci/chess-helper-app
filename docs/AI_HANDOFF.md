@@ -483,6 +483,57 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ---
 
+### 6.9 2026-12-29 01:15–01:50：实局三连败的根因链修复（标定锁存、引擎拒绝非法局面、后台重定位、弹窗抢焦点重试）（提交 `58f0810`、`6b70aa2`）
+
+**背景**：01:20–01:39 的 `help_run5` 里连输三局，日志复盘定位到 4 个互相叠加的独立缺陷（不是棋力问题）：
+
+1. **JJ 棋盘区域漂移 + 坏帧自锁**（`board_locator.py`）
+   - 现象：残局/过渡帧时 `_detect_jj_grid` 霍夫检测漂移（`708x765@(1715,406)` → `712x765@top+10` → `728x854@top-40` → `739x765`），整盘识别错位 → 缺将/错位 → 识别风暴。
+   - 修复：**标定锁存**（模块级 `_GRID_CALIBRATION`）：`_region_plausible(reg, win)`（纵横比 1.02–1.16、`fx∈[-0.02,0.12]`、`fy∈[0.15,0.35]`、`fw∈[0.80,1.02]`、`fh∈[0.45,0.66]`，实测可拒掉结算缩小棋盘 `1792,367,561,854` 与所有历史漂移值）；`_note_grid_detection` 需**连续两次**自检一致（同尺寸按窗口平移对齐，±6 px）才 `_lock_calibration`；`_calibrated_region_for(win)` 同尺寸只平移不重检、窗口尺寸变化自动失效重标；`resolve_current_board_region()` 优先用锁存；`_detect_jj_grid` 与锁存偏差 >12 px 直接拒绝。`help_run5` 全程区域稳定在 `1715,406,708,765` 未再漂移。
+   - 测试：`tests/test_grid_guard.py` 11 项（合理性/锁存确认/平移/缩放重标/复用不重检）。
+
+2. **Pikafish 对「非行棋方可直接吃将」的 FEN 直接退出（exit 1）→ 引擎重启风暴**（`processor.py`、`engine.py`）
+   - 白盒验证（`_live3/test_engine_fen.py`）：手喂 `position fen rnbakabnr/9/9/p1p1p1p1p/9/9/P7P/2N1C2C1/9/1RBAKABNR w`、`.../1RcAKABNR w`（缺帅 + 红车/红帅直指黑将）时引擎打印 `info string CRITICAL ERROR: Command position fen ... failed. Reason: Unsupported position. King can be captured.` 后**进程直接退出**；同一 FEN 改黑方行棋（`... b`）不报错 → 是否触发取决于行棋方。
+   - 实局链条：结算退出后同步重定位卡 23 s → 积压帧里识别出缺帅残缺盘面 → `_handle_illegal_board` 因非法变化类（`is_multi_step` 等）**强制同步**接受了这个盘面 → 送引擎 → 引擎退出重启 → 新帧还是残缺盘面 → 循环（01:24:47–01:25:02 十余次 exit=1）。
+   - 修复：
+     - `processor.opponent_king_attacked(board, by_red)`：车（第 1 子为车）、炮（第 2 子为炮）、马（含正确蹩马腿：`(±2,±1)` 马腿在 `(±1,dc)`、`(±1,±2)` 马腿在 `(dr,±1)`；首版写成了紧邻将帅→被单测抓到并已纠正）、兵/卒（正向 + 过河横吃）、将帅照面。
+     - `_fen_plausible(fen, side_red=None)` 增加行棋方可吃将判定；`_get_engine_move` 传 `side_red=is_red`。
+     - `_board_plausible_for_side(board)`：将帅各 1 且行棋方不能直接吃将；`_handle_illegal_board` 对 `board_impossible` 的盘面**禁止强制同步**（与 `is_illegal_board` 同样走「拒绝 + 重试」，3 s 后仍不成立转结算锁存）。
+     - `ChessEngine`：`_is_unsupported_position_error(lines)`（含 `CRITICAL ERROR` 或 `Unsupported position`）；`_rejected_fens`（上限 128，满了清空）记住被拒 FEN；`get_bestmove`/`probe_position` 命中即直接返回空，不再让引擎重启。
+   - 测试：`tests/test_position_safety.py` 20 项（车/炮/马腿/兵卒/照面/缺将/结构校验、`_board_plausible_for_side`、引擎识别+记忆+跳过+探测）。
+
+3. **同步自动定位冻结整条流水线 22 秒**（`board_locator.schedule_board_relocate`）
+   - 现象：结算退出后 `handle_locating_board_tasks()` 在识别线程里同步跑霍夫圆（2× 放大），01:24:04–01:24:27 日志全停、连续截图停摆，新局直接超时判负。
+   - 修复：`schedule_board_relocate(reason, min_interval=8.0)` 后台线程执行，`_RELOCATE_LOCK` 防并发 + `last_start` 频率限制；JJ 已有锁存标定（`_calibrated_region_for`）直接跳过；失败复位 `running`。`processor` 两处（结算退出、空盘/结算 20 s）改调用它。
+   - 测试：`test_grid_guard.py::TestScheduleBoardRelocate` 5 项（后台执行+节流、防并发、JJ 锁存跳过、无锁存执行、异常复位）。
+
+4. **外部程序周期性抢前台/盖住棋盘 → 自动走子直接放弃**（`auto_player.py`）
+   - 现象：`rustdesk.exe` 常驻，`RustDesk - Connection Manager` 窗口 `(1995,0,2520,857)` 约每分钟弹出并抢前台（只是连 `10.255.255.1:21116` 超时重试，无远程连接）；01:33:53 出现前台 `Microsoft To Do`，`_ensure_target_visible` 单次置前失败即 `自动走子跳过：棋盘被遮挡或游戏窗口无法置于前台` → 未落子超时。弹窗遮住棋盘右上时识别出缺将（`MARKER_MISSING k=1 K=0`）→ 非法风暴 → 结算误判。
+   - 修复：`_ensure_target_visible` 改为在 `VISIBLE_RETRY_TIMEOUT_SEC=2.6 s` 内每 `VISIBLE_RETRY_INTERVAL_SEC=0.35 s` 重试（`_block_reason` + `activate_window`，每次 `ACTIVATE_WAIT_SEC=0.25 s`）；只有校验通过才返回 True 并点击，超时则失败并提示（日志「已把游戏窗口提到前台（重试 N 次后恢复）」/「仍无法把游戏窗口置前（…，已尝试 N 次）」）；重试期间自动走子被关闭立即退出。
+   - 测试：`test_auto_player.py` +3 项（两次失败第三次成功正常点击并落子、持续遮挡重试后放弃且零点击、重试中被关闭立即停止）。
+
+5. **残留风暴时间戳误判新局为结算**（`processor.py`，`6b70aa2`）
+   - 现象（`help_run6` 01:44:40）：启动时停在结算屏，`MARKER_MISSING` 丢帧循环 30 余秒期间 `storm_start` 保持旧值；点「再来一局」后第一帧残缺盘面（`棋子P在位置(3,3)不合法`）一来就满足 `now - storm_start > 3 s`，误判结算并多发一次 `NON_GAME_SCREEN`，白卡约 4 秒（随后自动退出结算并正常开局）。
+   - 修复：`_ILLEGAL_STATE` 增加 `last_seen`，`_handle_illegal_board` 若距上一帧非法 > `ILLEGAL_STORM_GAP_SEC=1.5 s` 则视为新风暴（清零 `prev/same_since/storm_start`）；`reset_illegal_storm()` 同步清 `last_seen`。
+   - 测试：`test_processor.py` +1 项（跨 30 s 丢帧的旧时间戳不触发结算；同候选持续 >3 s 仍正常锁存）。
+
+**测试**：`py_compile` 通过；`unittest` **155 项 OK**（114 → 125 → 154 → 155）。
+
+**修复后实局验证（`help_run6.log`，01:43:48 启动新版）**：
+- 启动时位于结算屏（`检测到缩小棋盘（游戏结算界面）`，复用已保存区域 `(1715,406,708,765)`，全程未漂移）；点「再来一局」→ `Side Detection: Detected Red King at top -> I am BLACK`；开局的旧风暴误判见上条 5（已修，`6b70aa2`）。
+- **4 局全胜（连胜）**：对局 1（黑，01:44:44–01:52:20）、对局 2（黑，01:52:37–01:56:20）、对局 3（红，01:57:52–02:00:25）、对局 4（黑，02:01:00–02:08:04）；每局结算屏显示「胜 … +2000」。四局间均由工具 `pynput` 点结算屏「再来一局」继续（坐标随画面 `(2106,1310)` 或 `(2065,1255)`，按钮位置在不同结算屏略有变化，均命中）。
+- 对局期间统计（01:44:40 之后）：**自动走子点击 82 次全部「第 1 次尝试」成功**，0 次未生效/重试；3 次「自动走子放弃: 推荐 … 等待期间局面变化或识别不稳定」（均为强制同步后瞬时双推荐/动画过渡，安全放弃）；0 次「自动走子跳过：棋盘被遮挡」。
+- 节奏实测：难度 0.02–0.97（n=90）；思考 1.7–5.1 s（简单档 58 步 1.70–2.50 s、中等 20 步 3.20–4.20 s、困难 12 步 4.50–5.10 s）；随机等待 1.01–3.29 s（简单 52 步 1.01–2.18、中等 19 步 1.44–2.78、困难 11 步 2.01–3.29，均值 1.89）；提子→落点间隔 0.23–0.62 s（均值 0.40）。
+- 引擎 `exit code=None` 共 **5 次**，全部是**新开局过渡帧的残缺 FEN** 在 `probe_position` 被引擎拒绝（01:52:38 结算过渡 1 次；01:52:48 对局 2 开局、01:58:02 对局 3 开局、02:01:06 对局 4 开局各 1–2 次），随后 `_remember_rejected_fen` 记忆 + `get_bestmove` 跳过（「跳过已知被引擎拒绝的非法局面」共 5 次）→ 立即恢复出招，**无一次重启风暴**（旧版同类场景十余次连续退出）。新局首步会因该过渡帧多耗约 1–3 s，随后正常。
+- 终局/中途均出现过的「检测到巨大变化」+ 短暂 `非法将帅数量 0 个` 帧：被 `_board_plausible_for_side` 拒绝强制同步（`拒绝强制同步(非法局面)`），下一稳定帧恢复；未再出现残缺盘面进入分析。
+- 用 `popwatch.py` 观察外部窗口：`RustDesk - Connection Manager` 仍周期性出现，但对局期间未再触发窗口校验失败。
+
+**最新代码重启验证（`help_run7.log`，02:09:52 启动，含 `6b70aa2`）**：启动在结算屏 → 02:10:04 `判定为结算/非对局画面` 后稳定「保持结算画面状态」；02:10:30 点「再来一局」→ 02:10:35 `退出结算状态` → 02:10:37 直接 `节奏: 难度 0.25 → 思考 2.5s (probe lines=3, gap=3)` → `b2e2` 第 1 次尝试成功；**无开局误判结算、无稳定超时、无引擎拒绝**（`6b70aa2` 生效，新局起步干净）。对局 5（红方，02:10:33–02:18:2x）：25 次自动走子点击全部「第 1 次尝试」成功，1 次终局过渡期安全放弃（`推荐 i8g9 等待期间局面变化或识别不稳定`），0 次引擎退出/拒绝/遮挡跳过，**胜 +2000**。本轮实局合计 **5 连胜**。
+
+**仍存局限**：① 外部弹窗（RustDesk 等）若持续遮挡超过 2.6 s，仍会放弃当前这一步（不会误点，但可能超时）；未改动/未关闭用户任何外部程序。② 非空结算屏在「尚未进入过结算锁存」时只表现为 `MARKER_MISSING` 丢帧循环（不刷屏、不崩，但 20 s 一次「空盘/结算」告警并后台尝试重定位——JJ 有锁存时直接跳过）；进入过结算锁存后能稳定保持。③ 每次新开局的首个过渡帧仍可能被强制同步成残缺 FEN → 引擎 `probe` 拒绝 1 次并重启（约 1–3 s，已记忆跳过，不再风暴）；若想让新局首步更干净，可考虑「`forced_sync` 下稳定闸门超时即放弃分析」而不是继续分析（当前设计是继续 + 自动走子复核）。④ 自动走子/游戏规则合规性仍由用户判断。
+
+---
+
 ## 7. 已知问题、限制与坑（按优先级）
 
 1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
@@ -502,7 +553,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 15. **仓库体积**：`.git` 约 150 MB（历史中含较大二进制对象），`.venv` 约 1.4 GB、`retrain/` 清理后约 **385 KB**、`app/Pikafish` 约 55 MB，均不入库；clone 后需自备引擎（CONFIG §6）。
 16. **未使用/遗留代码**：`Flask`、`pyautogui`、`simulation.py`、`marker_detector.py` 等部分为上游遗留或特定功能使用，改动前先确认调用链（2026-12-28 已删 `log_viewer.py`、`pulldown_arrow*.png`、`icon-chinachess.icns`、`request_alternative_move`、`next_board`、`toggle_theme`、`manually_capture_once`、`analysis_mode` 等；`pynput` 现在被 `auto_player.py` 使用）；`requirements.txt` 是上游 macOS 版（含 pyobjc，且 numpy 钉在 1.24.3，与本机实际 2.2.6 不符），Windows 以 `requirements-windows.txt` + `requirements-windows-lock.txt` 为准。
 17. **远端分支 `ui-MatteRetro`**（`970be60`）是另一条 UI 分支，与 `main` 不同步；除非用户明确要求，不要合并或推送它。
-18. **自动走子的限制**：① 只用系统鼠标左键「先点起点、再点终点」，若游戏只接受拖拽需改 `AutoPlayer._click`；② 只认平台标题（`JJ象棋`/`天天象棋`），微信窗口标题合并成「微信」或游戏窗口不在前台/被遮挡时会被跳过并提示「自动走子: 游戏窗口不可用」；③ 局面与推荐时不一致就放弃（不会替用户「纠错」），所以用户手动走子后不会重复落子；④ 点击后 3 s 内棋盘画面必须变化才算成功，识别卡顿/界面动画过长会触发重试或提示「自动走子未生效,请检查窗口」；⑤ 开启自动走子等于让程序操作游戏，是否违反游戏/平台规则由用户自行判断，默认关闭。
+18. **自动走子的限制**：① 只用系统鼠标左键「先点起点、再点终点」，若游戏只接受拖拽需改 `AutoPlayer._click`；② 只认平台标题（`JJ象棋`/`天天象棋`），微信窗口标题合并成「微信」或游戏窗口被遮挡/被外部程序（本机实测 `RustDesk - Connection Manager` 约每分钟弹一次抢前台）抢占时，会在 `VISIBLE_RETRY_TIMEOUT_SEC=2.6 s` 内反复重试置前；仍失败才跳过并提示「自动走子: 游戏窗口不可用」（期间绝不向被遮挡位置点击）；③ 局面与推荐时不一致就放弃（不会替用户「纠错」），所以用户手动走子后不会重复落子；④ 点击后 3 s 内棋盘画面必须变化才算成功，识别卡顿/界面动画过长会触发重试或提示「自动走子未生效,请检查窗口」；⑤ 开启自动走子等于让程序操作游戏，是否违反游戏/平台规则由用户自行判断，默认关闭。
 
 ---
 
@@ -569,7 +620,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **114 项**，含自动走子 26 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 15 项、checker 结算退出 3 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **155 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项）；FEN 校验、配置合并等也覆盖。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -584,7 +635,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [ ] 可选：把 `auto_play` 加进 `docs/CONFIG.md` 示例截图/说明之外的用户手册（目前 CONFIG 已有字段说明）；评估是否需要在自动走子时同时禁用「手动」复盘箭头。
 - [x] **残局识别抖动误判防护（第一版，§6.7）**：投票 3 帧、引擎分析前稳定闸门（普通 3 帧/0.42 s，强制同步 5 帧/1.0 s）、强制同步稳定门槛 1.0 s（并修复跨帧状态失效）、自动走子等待期间持续复核原始识别画面 + `confirm_sec`。
 - [x] **实局复测与生命周期修复（§6.8，`fdf2670`、`388f774`）**：窗口置前三级兜底 + `_block_reason` 日志；重试截图/非法日志节流；纳秒时间戳归一化（稳定闸门不再永远超时、过期帧过滤生效）；结算锁存退出要求将帅齐全；非法局面持续 >3 s 转结算锁存。免费场实测一胜。
-- [ ] **继续实局验证（用户要求「测试顺了换成 5000 场」）**：多打几局观察：① 结束画面能否稳定进入结算锁存、下一局能否自动退出并重定位；② 引擎偶发 `exit code=1` 崩溃（01:09 对局 2 一次，自动重启恢复）是否复现、是否由某类非法 FEN 触发；③ 中后盘长时间非法/历史不一致帧的占比，若仍频繁需做识别层二次全量复核；④ 长跑稳定性（自动重启、内存、日志量）。
+- [x] **非法盘面拦截与实局稳定性修复（§6.9，`58f0810`、`6b70aa2`）**：JJ 标定锁存（二次确认+几何合理性+偏差拒绝，根治残局漂移）；`opponent_king_attacked`/`_fen_plausible(side_red)`/`_board_plausible_for_side` 禁止把「行棋方可直接吃将」的残缺盘面强制同步/送引擎；引擎识别 `CRITICAL ERROR / Unsupported position` 并记忆被拒 FEN（`_rejected_fens`），不再重启风暴；结算退出/空盘 20 s 改后台重定位（解除 23 s 冻结）；自动走子被抢焦点时 2.6 s 内重试置前（绝不向遮挡处点击）；旧风暴时间戳跨长丢帧间隔作废。
+- [ ] **继续实局验证（用户要求「测试顺了换成 5000 场」）**：`help_run6` 已确认新版开局/中局连续 12 步自动走子正常；尚需多打几局观察：① 结束画面（胜负结算屏）能否稳定进入结算锁存、下一局点「再来一局」后能否自动开局；② 引擎 `exit code=1` 是否彻底消失（新版至今 0 次）；③ 中后盘历史不一致帧占比；④ 长跑稳定性（30 min 自动重启、内存、日志量）；⑤ 若 RustDesk 等弹窗持续 >2.6 s 仍会跳过该步（不会误点）。
 - [ ] （可选）`_detect_jj_grid` 在结算/非对局画面不应改写 `regions.board`（目前靠退出结算后才 re-locate 兜底，结算屏期间若误标定一次，下一局可能用错区域直到再次重定位）。
 - [ ] **实局验证新节奏与防护**（需用户授权/自行启动）：在免费场观察思考时间（简单/困难）、落子等待与间隔是否符合预期、开局步时是否够用；若某格被缓存锁成错误棋子持续数秒导致误判，补「识别层二次全量复核」或 FEN 合理性复核。
 
@@ -631,7 +683,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-29 凌晨：自动走子上线 → 节奏随机化 → 人类化节奏 → 实局生命周期修复（本地提交，**未推送**）
 
-- 本地 `main` 领先 `origin/main`（`5e53d78`）13 个提交；均未推送（用户长期要求不自动 push）。相关提交（新→旧）：
+- 本地 `main` 领先 `origin/main`（`5e53d78`）17 个提交；均未推送（用户长期要求不自动 push）。相关提交（新→旧）：
+  - `6b70aa2` fix(processor): expire stale illegal-storm timestamp after long frame-drop gaps（§6.9）
+  - `58f0810` fix(stability): block impossible positions from engine, background relocation, retry activation（§6.9）
   - `388f774` fix(lifecycle): normalize ns frame timestamps, settle-lock on end screens (win-screen final board), stall->settlement fallback（§6.8）
   - `fdf2670` fix(auto-play): reliable window activation + retry/log throttling to stop illegal-state storms（§6.8）
   - `7625dea` feat(pace): human-like adaptive think time, longer randomized delays, board-stability guards for auto-play（§6.7）
