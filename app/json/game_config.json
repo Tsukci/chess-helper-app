@@ -100,8 +100,8 @@
     "side_lock": "auto",
     "auto_restart_minutes": 30.0,
     "engine_params": {
-        "movetime": "3000",
+        "movetime": "8000",
         "depth": "20",
-        "goParam": "depth"
+        "goParam": "movetime"
     }
 }

@@ -5,6 +5,11 @@ import platform
 from PIL import Image
 import imagehash
 
+try:  # OpenCV 仅用于 compute_image_hash 的快速路径；缺失时回退到 imagehash
+    import cv2 as _cv2
+except Exception:  # pragma: no cover - optional dependency fallback
+    _cv2 = None
+
 # 管理开发环境与打包环境下的路径
 def resource_path(*path_parts):
     """获取资源文件的绝对路径
@@ -448,22 +453,35 @@ def convert_to_builtin_type(obj):
         
 def compute_image_hash(image_array):
     """
-    计算图像哈希值 (dHash)
+    计算图像哈希值 (dHash，64 bit，返回 16 位十六进制字符串)
     Args:
         image_array: numpy 数组 (BGR or RGB) 或 PIL Image
     Returns:
-        hash string
+        hash string；失败返回 None
+
+    numpy 输入走 cv2 快速路径（9x8 缩放 + 相邻列比较），比经 PIL/imagehash
+    快约 7 倍；帧内逐格哈希每帧调用 90 次，是识别循环的固定开销。
+    哈希仅用于同一进程内前后帧比较，不落盘。
     """
     try:
         if isinstance(image_array, np.ndarray):
-            # 转换为 PIL Image
-            if image_array.ndim == 3 and image_array.shape[2] == 3:
+            if image_array.ndim == 3 and image_array.shape[2] in (3, 4):
+                arr = image_array[:, :, :3]
+                if _cv2 is not None:
+                    small = _cv2.resize(arr, (9, 8), interpolation=_cv2.INTER_AREA)
+                    gray = _cv2.cvtColor(small, _cv2.COLOR_BGR2GRAY)
+                    bits = (gray[:, 1:] > gray[:, :-1]).reshape(-1)
+                    return np.packbits(bits).tobytes().hex()
                 # 假设是 BGR (OpenCV default)，需要转 RGB
                 # 但 dHash 对灰度也行，转 RGB 比较保险
-                img_rgb = image_array[..., ::-1] # BGR to RGB
+                img_rgb = arr[..., ::-1]  # BGR to RGB
                 pil_img = Image.fromarray(img_rgb)
             elif image_array.ndim == 2:
-                 pil_img = Image.fromarray(image_array)
+                if _cv2 is not None:
+                    small = _cv2.resize(image_array, (9, 8), interpolation=_cv2.INTER_AREA)
+                    bits = (small[:, 1:] > small[:, :-1]).reshape(-1)
+                    return np.packbits(bits).tobytes().hex()
+                pil_img = Image.fromarray(image_array)
             else:
                  return None
         elif isinstance(image_array, Image.Image):

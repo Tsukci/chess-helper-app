@@ -1,6 +1,16 @@
 import sys
+import time
 import traceback
 import os
+
+# 启动耗时打点基线（越早越好，后续日志里的 [startup] 都以它为 0 点）
+_START_TS = time.perf_counter()
+
+
+def _startup_elapsed_ms():
+    return (time.perf_counter() - _START_TS) * 1000.0
+
+
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import Qt, QLoggingCategory
 
@@ -22,7 +32,10 @@ else:
         sys.path.insert(0, project_root)
 
 from app.chess.context import logger
+from app.tools.single_instance import acquire_instance_lock, release_instance_lock, show_already_running_message
 from app.ui.main_window import MainWindow
+
+logger.info(f"[startup] 模块导入完成: {_startup_elapsed_ms():.0f} ms")
 
 # 线程静默死亡是"过段时间就不行了"的根因之一：把未捕获线程异常记入日志，便于定位
 import threading
@@ -123,10 +136,21 @@ def excepthook(exctype, value, tb):
 def main():
     sys.excepthook = excepthook
 
-    # OpenCV 默认按核数(16)开线程池，滤波/霍夫变换在多帧循环里会把 CPU 拖满；限到 2 线程
+    # 单实例保护：重复双击时提示并退出，避免多实例同时截图/抢引擎/互相抢占配置
+    if not acquire_instance_lock():
+        msg = ("象棋助手已经在运行了。\n"
+               "请先关闭已有窗口后再启动，避免多个实例同时截图抢占引擎。")
+        print(msg, flush=True)
+        logger.warning("[startup] 检测到已有实例在运行，本次启动退出")
+        show_already_running_message("象棋助手已在运行", msg)
+        sys.exit(0)
+    logger.info(f"[startup] 单实例锁已获取: {_startup_elapsed_ms():.0f} ms")
+
     try:
+        # OpenCV 默认按核数(16)开线程池，滤波/霍夫变换在多帧循环里会把 CPU 拖满；限到 2 线程
         import cv2
         cv2.setNumThreads(2)
+        logger.info(f"[startup] OpenCV 线程限制完成: {_startup_elapsed_ms():.0f} ms")
     except Exception:
         pass
     
@@ -135,11 +159,20 @@ def main():
     
     # 尽早触发屏幕录制权限申请
     check_screen_recording_permission()
+    logger.info(f"[startup] 引擎/权限预检完成: {_startup_elapsed_ms():.0f} ms")
     
     app = QApplication(sys.argv)
+    logger.info(f"[startup] QApplication 创建完成: {_startup_elapsed_ms():.0f} ms")
     window = MainWindow()
+    logger.info(f"[startup] 主窗口构造完成: {_startup_elapsed_ms():.0f} ms")
     window.show()
-    sys.exit(app.exec())
+    app.processEvents()  # 立刻把首帧画出来，避免系统繁忙时窗口看起来"没出现"
+    logger.info(f"[startup] 主窗口已显示: {_startup_elapsed_ms():.0f} ms")
+    try:
+        exit_code = app.exec()
+    finally:
+        release_instance_lock()
+    sys.exit(exit_code)
 
 # 这个if是判断当前脚本文件是否为独立直接运行的,如果是,则条件通过, 
 # 如果是作为模块导入到其他文件后运行到这里的,则条件不通过.  

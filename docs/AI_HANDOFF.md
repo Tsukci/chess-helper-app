@@ -1,7 +1,7 @@
 # AI 交接文档（AI_HANDOFF）
 
 > 目的：让下一个接手的 AI（或开发者）在**不重新摸索**的情况下理解、运行、调试并继续开发本项目。
-> 最后更新：2026-12-26 00:20（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
+> 最后更新：2026-12-28 22:35（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
 
 ---
 
@@ -10,14 +10,15 @@
 - **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。**只读屏幕、只在自己窗口显示，不注入游戏进程、不模拟点击、不自动走子。**
 - **仓库**：`D:\Doubao\chess-helper-app`；远端 `https://github.com/Tsukci/chess-helper-app.git`，分支 `main`（另有远端分支 `ui-MatteRetro`，非主线，勿误推）。
 - **运行环境**：Windows 11，物理屏 2520×1680、缩放 175%（Qt 逻辑 1440×960）；Python 3.10.22，虚拟环境 `.venv`（其 `base_prefix` 是共享 conda 环境 `D:\miniconda\envs\myenv`，**不要删除/改动该 conda 环境**）；依赖锁定见 `requirements-windows-lock.txt`。
-- **当前状态（2026-12-26 00:15 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 重新启动实例成功（窗口可见、识别线程与引擎线程在跑）。**启动很慢**（进程到窗口约 1 分钟，疑似机器高负载/OEM 性能模式，未发现代码崩溃）。2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出（`gui_out2.log` 末行「手动定位已取消」，两个重定向日志均无 Traceback），此后未再启动；GitHub 推送期间（00:2x）确认无 `main.py`/`git`/GCM 残留进程。
-- **本次提交（2026-12-26）**：把 12-19～12-21 的全部未提交代码改动、配置校准值、`docs/` 文档、依赖锁、retrain 文本资产（脚本/标注/笔记）整理后提交推送；二进制/训练集/引擎/虚拟环境仍不入库。
+- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。
+- **本次提交（2026-12-28，本地 commit，未推送 GitHub）**：性能/稳定性优化 + 单元测试 + CI + 文档同步；详见 §11。
 - **最容易踩的坑**：
   1. 坐标有两套：`board_coords` 是 **800×900 归一化画布坐标**；`regions.board` 是**物理屏幕像素**。
-  2. 日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`（不是 AppData）；DEBUG/print 只在 stdout。
-  3. `game_config.json` 运行时会被原子覆写，手改前先退程序。
+  2. 日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`（不是 AppData）；DEBUG/print 只在 stdout。启动阶段另有 `[startup] ... ms` INFO 日志。
+  3. 配置分两份：仓库 `app/json/game_config.json` 是只读默认；运行时改动写入 `%APPDATA%\ChessHelper\game_config.json` 并叠加生效。手改/删除运行时文件前先退程序。
   4. 窗口/进程 PID、hwnd 都是易变的，文档里的旧 ID 不能当常量用。
   5. 不要动用户的 v2rayN；GitHub 直连较慢但可通，push 卡住先查网络而不是改代理软件。
+  6. 已有实例在跑时再次启动会被单实例锁拦下（弹窗提示后退出）；「定时清理重启」会先释放锁再拉起新进程，不会自杀。
 
 ---
 
@@ -73,6 +74,8 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | 引擎子进程 | `app/Pikafish/src/pikafish.exe`（UCI） | 独立进程，PID 随分析/崩溃重启变化 |
 
 > `.venv\Scripts\python.exe` 是启动器（实测父 PID 16272，约 7 MB），真正跑代码的是它拉起的 `D:\miniconda\envs\myenv\python.exe -u app\main.py`（子 PID 32700，约 150–440 MB）。停止时按命令行匹配 `main\.py` 会把两个都杀掉。
+>
+> 2026-12-28 起：`process_queue` 有界（`MAX_PENDING_FRAMES=4`，满时丢最旧帧）；连续截图线程复用单个 `mss` 实例并用 `stop_event.wait`；`sort` 线程的 Condition 等待带 0.5 s 超时，停止时能及时退出不再泄漏；主进程启动时持有单实例 mutex（`app/tools/single_instance.py`），自动重提前先释放。
 
 ---
 
@@ -80,24 +83,27 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 
 | 文件 | 职责 | 关键入口 / 锚点 |
 |---|---|---|
-| `main.py` | 程序入口；`cv2.setNumThreads(2)`；引擎文件复制；全局线程异常钩子；Qt 启动 | `main()`（约 123 行） |
+| `main.py` | 程序入口；单实例锁（`acquire_instance_lock`，重复启动弹窗退出）、`cv2.setNumThreads(2)`、引擎文件复制、`[startup]` 计时日志、全局线程异常钩子、Qt 启动 | `main()`（约 130 行） |
 | `ui/main_window.py` | 主窗口（约 1080 行）：全部控件、菜单、线程启停、窗口几何记忆、**30 分钟自动重启**、手动定位器 `ManualPositioner` | `MainWindow.__init__`（29）、`on_start/on_stop`（459/471）、`_auto_restart`（930）、`_restore/_save_window_state`（952/971）、`moveEvent`（1009）、`on_exit/closeEvent`（1024/1056） |
 | `ui/board_display.py` | 助手自己的棋盘绘制（棋子、箭头、动画、皮肤底图切换）；`paintEvent` 在 132 行附近 | `BoardDisplay` |
-| `chess/context.py` | 全局单例 `context`（`ChessContext`）：配置加载/原子保存、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes` | `load_config`（144）、`save_config`（232）、模块末尾 `context = get_context()` |
+| `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`DEFAULT_ENGINE_PARAMS` | `load_config`（~230）、`save_config`（~320）、模块末尾 `context = get_context()` |
 | `chess/board_locator.py` | **最复杂模块（约 1700 行，81 KB）**：窗口查找（Win32/macOS）、DPI 换算、棋盘区域定位、格线/圆盘/Hough 检测、实时区域解析、窗口移动监控 | `find_game_window`（约 250）、`find_window_by_title_windows`（197）、`resolve_current_board_region`（1025）、`_detect_jj_grid`（1071）、`_detect_grid_hough`（1355）、`monitor_window_movement`（1560 附近）、初始定位写 `regions`（993） |
-| `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理 | `recognize_piece_from_grid`（约 123–240）、`_y_center/_x_center`（138–141）、`_mask_hint_overlay`（468） |
+| `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布，`map_grid_centers`）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理（cv2 掩码 + 1/4 缩略中值背景）、整图奶油色掩码 `_cream_mask` 复用 | `recognize_piece_from_grid`（约 120–430）、`map_grid_centers`、`_cream_mask` / `_disc_center` / `_snap_edge_center`、`_mask_hint_overlay` |
 | `chess/piece_recognizer.py` | ONNX Runtime 封装（16 类，80×80 输入）；**线程限流与关闭自旋的修复点** | `ChessPieceRecognizer.__init__`（8，SessionOptions 在 28–37）、`recognize_batch`（108） |
 | `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发 | `start_process_worker`、`process_worker`（694）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`（712）、`result_handler_worker`（734） |
 | `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程、手动刷新（硬重置） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183）、`manually_capture_once`（258） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
-| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、`go depth/movetime` 预算换算、FEN/着法解析、bestmove 回调 | `_get_default_engine_path`（41）、`start`（58）、分析预算换算（242–256）、裸局面重试（274+） |
+| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→3–10 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调 | `_get_default_engine_path`、`start`、`resolve_go_command`、`get_bestmove`、裸局面重试 |
 | `chess/history.py` | 走子历史与 FEN 锚点（中断恢复） | `MoveHistory` |
 | `chess/hash_checker.py` | 稳定帧/dHash 过滤（连续模式每帧入队，主要用于重试/手动路径） | `filter_stable_frame` |
 | `chess/marker_detector.py` | 棋盘标记点（`.` 提示点等）检测 | — |
 | `chess/border_detector.py` | 棋盘边框/直线检测（定位辅助，33 KB） | — |
 | `chess/simulation.py` | 局面模拟/走子推演辅助 | — |
 | `chess/message.py` / `message_bus.py` | 跨线程消息类型与发布订阅 | `MessageType` |
-| `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
+| `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希（`compute_image_hash`：numpy 输入走 cv2 快速 dHash，PIL 输入走 imagehash）、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
+| `tools/single_instance.py` | 单实例锁：Windows 命名 mutex（进程退出/崩溃自动释放），其它平台临时锁文件；`SingleInstanceLock`、`acquire_instance_lock` / `release_instance_lock`、`show_already_running_message` | `SingleInstanceLock.acquire/release` |
+| `tests/` | 纯逻辑单元测试（unittest，38 项，离线）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁 | `python -m unittest discover -s tests -t . -v` |
+| `.github/workflows/ci.yml` | GitHub Actions：Windows runner 上 py_compile + 单元测试（仅装测试所需轻量依赖） | — |
 | `tools/log_config.py` / `log_viewer.py` | 日志器封装 / 日志查看 UI | — |
 | `themes/` | `dark.qss` / `light.qss` / `theme_manager.py` | — |
 | `json/game_config.json` | 主配置（见 [`CONFIG.md`](./CONFIG.md)） | — |
@@ -258,17 +264,41 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - 23:57 手动重启：进程 23:57:26 创建，23:57:54 才打印首次配置加载、23:58:19 第二次加载与模型初始化完成，随后窗口出现（hwnd `0x1400922`，物理矩形 499,181–1230,1367），py-spy 显示采集/识别/定位线程均在运行。结论：**启动阶段在高负载下极慢（约 1 分钟），用户可能在窗口出现前关闭了它**。
   - 当时屏幕右下角有 OEM 电脑管家类「性能模式切换」弹窗（电源已连接，建议切换高能模式）。助手不代点鼠标；如用户愿意，可让其手动点「立即切换」以改善启动/卡顿。
 
+### 6.1 2026-12-28 全面优化（本地已提交，未推送）
+
+**启动与稳定性**
+- `app/main.py`：导入/建 Qt/显示窗口各阶段写 `[startup] ... ms` INFO 日志（冒烟实测：模块导入 ~1.0 s、QApplication ~1.1 s、主窗口显示 ~2.0 s）；`app.processEvents()` 立刻刷出首帧。
+- 单实例锁 `app/tools/single_instance.py`（Windows 命名 mutex）：重复启动提示"已经在运行"后退出；`_auto_restart` 前先 `release_instance_lock()`，拉起失败再抢回。
+- `context.load_config()` 复用已有 `Platform`（含 ONNX `piece_recognizer`），不再每次重读配置都重建推理会话；去重了重复的 `_board_index` 赋值。
+- 配置拆分：仓库 `app/json/game_config.json` 为只读默认值，`save_config()` 写 `%APPDATA%\ChessHelper\game_config.json`；`_read_config_file()` = 默认 + 运行时 `merge_config()` 叠加。本机首次优化后启动已生成运行时文件。
+- `ManualPositioner` 手动两点定位改为写 `left/top/width/height`（旧版写成 `x/y`，重启后无法复用/与 mss 不兼容）；`closeEvent`（右上角 X）也保存配置。
+
+**性能（每帧约 180 ms 的截图周期里识别是主要 CPU 来源）**
+- `screenshot.py`：`process_queue` 从无界改为有界（`MAX_PENDING_FRAMES = 4`），满时丢弃最旧未处理帧（打印丢弃计数），防止处理跟不上时内存上涨/推荐延迟累积；连续截图线程复用同一个 `mss` 实例（每帧省约 4 ms）；用 `stop_event.wait()` 替代 `sleep` 便于快速停止；`stop_capture` 先清队列再发 STOP 哨兵。
+- `processor.py`：`result_sort_worker` 的 `Condition.wait()` 加 0.5 s 超时，修复每次"停止→开始"残留一条永久阻塞线程的泄漏。
+- `utils.compute_image_hash`：numpy 输入改走 cv2 快速 dHash（9×8 resize + 相邻列比较），90 格/帧哈希约 10 ms → 1.4 ms；PIL 输入仍走 imagehash。
+- `recognizer.py`：`preprocess_image(need_gray=False)` 网格路径不再算灰度图；奶油色圆盘掩码 `_cream_mask()` 每帧只算一次（cv2 位运算），`_disc_center` / `_snap_edge_center` / 弱格复投 / 低置信度回退都复用该掩码；`_mask_hint_overlay` 改用 cv2 inRange 掩码，背景估计改为 1/4 缩略 `medianBlur(9)` 再放大 + `cv2.copyTo`（提示圈出现时从 ~62 ms 降到 ~15 ms 量级）；新增纯函数 `map_grid_centers()` 便于测试。
+- 实测（合成帧全量 90 格）：全量识别帧 ~136 ms → ~113 ms（其中 ONNX 批量推理约 93 ms 占大头）。
+
+**引擎默认参数与 UI**
+- 默认 `engine_params` 改为 `{"movetime": "8000", "depth": "20", "goParam": "movetime"}`（与旧 `depth=20` 的 8000 ms 预算等价，显示更直观）；`engine.resolve_go_command()` 统一换算并做数值钳制；参数数字悬停 tooltip 显示实际计时（`describe_engine_budget`）。
+
+**工程化**
+- 新增 `tests/`（unittest，38 项全过，离线 <1 s）：坐标映射、奶油色掩码等价性、圆盘中心/边缘吸附、提示遮罩、dHash、FEN 生成/中文着法转换、`_fen_plausible`、引擎预算换算、配置合并、checker 合法走子、单实例锁。
+- 新增 `.github/workflows/ci.yml`：Windows runner 上 py_compile + unittest（只装 numpy/opencv/onnxruntime/pillow/ImageHash/loguru）。
+- `requirements-windows.txt` 的 numpy 对齐为 2.2.6（与锁文件/实测一致）。
+
 ---
 
 ## 7. 已知问题、限制与坑（按优先级）
 
-1. **启动慢 / 多实例风险**：机器高负载时启动可超过 1 分钟；用户可能以为打不开而反复双击，导致多实例同时截屏、抢引擎。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行 → `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
+1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
 2. **必须处于 JJ 对局内**：大厅、匹配中、结算页没有棋盘，会报「您似乎还没有开始对局~」或「无法自动定位棋盘」；这是预期提示，不是崩溃。
 3. **窗口标题**：JJ 小程序窗口标题应为「JJ象棋」；若微信把窗口合并成「微信」标题，靠打分兜底，但最好让 JJ 小程序窗口独立可见（不要最小化到托盘；最小化时 `GetWindowRect` 可能给负坐标/零尺寸）。
 4. **坐标与本机环境强绑定**：`regions.board`、头像区是本机物理像素；换分辨率/缩放/显示器、JJ 窗口布局大改后，依赖实时自标定，失败则手动定位。`game_config.json` 里的校准值不要当成跨机器通用常量。
 5. **置顶悬浮窗遮挡**：OEM 工具栏、桌面停靠栏、输入法/聊天弹窗等 topmost 窗口可能盖住助手或 JJ 窗口；助手只钳制自己的顶部位置，不能替用户关闭其它悬浮窗。
 6. **皮肤泛化**：格线检测对装饰性强的皮肤（绿皮、木纹深红皮）曾出问题，已有 Hough/经验带/圆盘仲裁多重兜底，但新皮肤仍可能需要 `retrain/work/` 下脚本诊断或补训练数据；棋子模型对未见皮肤边缘裁切样本可能误分类。
-7. **配置被运行时覆写**：主题、模式、皮肤索引、侧锁、重启间隔、引擎参数、定位区域/坐标都会触发 `save_config()`（原子写）。手改 JSON 前先退程序；提交前用 `git diff app/json/game_config.json` 检查是否只是本机标定漂移（该文件已被跟踪，见 §11）。
+7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。主题、模式、皮肤索引、侧锁、重启间隔、引擎参数、定位区域都会触发 `save_config()`（原子写运行时文件）。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
 8. **日志位置反直觉**：Windows 上文件日志在 `C:\Users\<用户>\Library\Logs\chess-helper-app\`（代码用 `~/Library/Logs`，沿用 macOS 路径习惯），不在 `%APPDATA%`。
 9. **DEBUG 不可见**：大量诊断是 `print`，不进日志文件；必须用重定向方式启动才能看到 `[continuous] region=`、`[DEBUG_GRID]`、`定时清理重启` 等。
 10. **引擎参数语义**：depth 模式实际被换算成 3–10 s 时间预算（§5.4），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
@@ -336,22 +366,22 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 ## 10. 后续待办 / 建议路线图（供下一个 AI 与用户确认）
 
 **稳定性 / 体验**
-- [ ] 排查启动慢：对 import 阶段做耗时打点（PySide6/cv2/onnxruntime/`app` 各模块），评估延迟导入；确认 OEM 性能模式（用户可手动切高能）与磁盘占用。
-- [ ] 单实例锁（如命名 mutex/锁文件），避免重复启动多开。
-- [ ] 启动时若 60 秒内窗口未出现，写明确错误/自动重试，并把「启动中」状态可视化（当前无任何反馈，用户容易以为卡死）。
-- [ ] 把 `game_config.json` 拆成「入库默认配置」+「`%APPDATA%` 运行时配置」，避免本机像素标定污染 git diff，也方便多机器。
+- [x] 启动耗时打点（`[startup]` 日志）已加；延迟导入未做（当前导入约 1 s，非主要瓶颈）。
+- [x] 单实例锁（命名 mutex，Windows 自动释放）已加，自动重启会先释放锁。
+- [ ] 启动时若 60 秒内窗口未出现，写明确错误/自动重试，并把「启动中」状态可视化（目前只有 `[startup]` 日志；窗口本身约 2 s 出现）。
+- [x] 配置拆分：入库默认 `app/json/game_config.json` + 运行时 `%APPDATA%\ChessHelper\game_config.json`。
 - [ ] 窗口状态按显示器/分辨率分键保存，换屏不串位。
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆。
-- [ ] 为 `board_coords` 映射、checker 合法性、engine 预算换算补单元测试（当前零测试）。
-- [ ] 评估引擎参数默认值（depth 模式封顶 10 s 是否符合用户预期；可考虑默认 movetime 8000–10000）。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，38 项）；FEN 校验、配置合并等也覆盖。
+- [x] 引擎默认参数评估：默认改为 `movetime 8000`（等价旧 depth=20），参数悬停 tooltip 说明实际耗时。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
 **工程 / 分发**
 - [ ] 补回 PyInstaller 打包配置（旧 README 提到 `ChessHelper.spec`，但仓库中不存在该文件）；评估引擎与 nnue（55 MB）首次启动下载方案，避免仓库/Git 历史膨胀。
-- [ ] GitHub Actions 做 `py_compile` + 最小导入测试（Windows runner）。
-- [ ] 整理 `requirements.txt`（上游 macOS）与 Windows 依赖，合并为跨平台说明；`numpy` 版本与锁文件对齐（实际 2.2.6，旧钉版 1.24.3 已过时）。
+- [x] GitHub Actions 做 `py_compile` + 最小导入测试（Windows runner，`.github/workflows/ci.yml`）。
+- [x] `requirements-windows.txt` 的 numpy 对齐为 2.2.6；`requirements.txt` 上游 macOS 版保留作参考，跨平台说明待补。
 - [ ] 确认 `ui-MatteRetro` 分支去留；如需合并，先与 `main` 做差异评审。
 - [ ] 若用户要求把 `retrain/` 数据集/模型二进制也上 GitHub，需先用 Git LFS 或 Release 附件，并确认无版权/隐私问题（截图可能含微信头像/昵称）。
 
@@ -379,6 +409,12 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   URL 中带 `Tsukci@` 可指定账号、避免 GCM 弹「Select an account」窗口；若 GCM 交互窗口在无人值守时阻塞，可改用 `tool_search` 加载 `mcp__github_oauth__` 系列工具走 GitHub API 作为备用（Contents API 不适合大批量或二进制文件；API 方式会在远端生成不同 SHA 的新提交，之后需 `git fetch` 并 rebase/reset 对齐，避免分叉）。
 - **公开仓库注意**：`app/models/jj_piece_model.onnx`（约 9 MB，微调模型）与 `tt_piece_model.onnx`（约 8.5 MB）在更早提交 `7b2ca21` 中已被跟踪，随本次推送一并公开；`retrain/review/labels.json`、`manifest.json` 为棋盘标注坐标（无微信头像/昵称），本次入库。若日后不希望公开模型或标注，需先将仓库转为私有，或用 `git filter-repo` 清理全部历史后强推（会重写 SHA，需同步所有克隆与 `ui-MatteRetro` 分支）。
 
+### 2026-12-28 本地优化提交（**尚未推送到 GitHub**）
+
+- 内容：`app/main.py`、`app/chess/context.py`、`app/chess/engine.py`、`app/chess/processor.py`、`app/chess/recognizer.py`、`app/chess/screenshot.py`、`app/ui/main_window.py`、`app/tools/utils.py`、`app/json/game_config.json`（引擎默认 movetime 8000）、`requirements-windows.txt`（numpy 2.2.6）、新增 `app/tools/single_instance.py`、`tests/`、`.github/workflows/ci.yml`、更新 `docs/AI_HANDOFF.md` / `docs/CONFIG.md` / `README.md`。
+- 验证：`python -m py_compile` 全部通过；`python -m unittest discover -s tests -t . -v` 38 项通过；重定向冒烟启动成功（`[startup] 主窗口已显示: 1997 ms`，无 Traceback，随后按进程名停止）。
+- 推送时仍用 12-26 记录的 SOCKS5 单命令代理方式；推完请把本节改为已推送并补 commit SHA/结果。
+
 ---
 
 ## 12. 关键路径与易变 ID 速查
@@ -387,9 +423,10 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 - 仓库根：`D:\Doubao\chess-helper-app`
 - 解释器：`D:\Doubao\chess-helper-app\.venv\Scripts\python.exe`（base：`D:\miniconda\envs\myenv\python.exe`，勿动）
-- 主配置：`D:\Doubao\chess-helper-app\app\json\game_config.json`
+- 主配置：仓库默认 `D:\Doubao\chess-helper-app\app\json\game_config.json`（只读）；运行时生效 `C:\Users\31118\AppData\Roaming\ChessHelper\game_config.json`
 - 日志：`C:\Users\31118\Library\Logs\chess-helper-app\chess_helper_YYYYMMDD.log`
 - 窗口状态：`C:\Users\31118\AppData\Roaming\ChessHelper\window_state.json`
+- 单元测试：`D:\Doubao\chess-helper-app\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v`（在仓库根运行）
 - 引擎：`D:\Doubao\chess-helper-app\app\Pikafish\src\pikafish.exe`（+ `pikafish.nnue`）；运行副本 `%APPDATA%\ChessHelper\Pikafish\`
 - 调试缓存：`C:\Users\31118\AppData\Local\ChessHelper\Cache\`
 - 诊断截图：`D:\Doubao\chess-helper-app\retrain\work\screen_phys.png`

@@ -7,7 +7,8 @@ python-dotenv==1.1.0
 # 图像处理
 opencv-python==4.11.0.86
 pillow==11.2.1
-numpy==1.24.3
+# 与本机实测一致（旧版 1.24.3 已过时；精确版本见 requirements-windows-lock.txt）
+numpy==2.2.6
 
 # 机器学习
 onnxruntime

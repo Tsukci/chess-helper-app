@@ -20,10 +20,11 @@
 - **自动窗口识别与跟随**：按窗口标题查找 JJ象棋/天天象棋，窗口移动、缩放后实时换算棋盘区域；支持高 DPI（本机 2520×1680 @175%）。
 - **自动棋盘标定**：格线投影 + 圆盘连通域 + Hough 直线多重检测，适配多种棋盘皮肤；失败时按经验比例兜底，也支持手动两点定位。
 - **棋子识别**：ONNX 微调模型（JJ 16 类，炮/卒/兵/砲混淆已解决，留出集准确率约 99.6%），多帧投票与合法性后处理。
-- **Pikafish 引擎**：支持 depth / movetime 两种思考预算，崩溃自动重启，FEN 异常时裸局面重试。
-- **稳健运行**：结算画面/异常遮挡 latch 防误判卡死；ONNX/OpenCV 线程限流避免占满 CPU；默认每 30 分钟自动拉起新进程清理内存/线程。
+- **Pikafish 引擎**：默认 `movetime 8000`（8 秒思考，与旧 depth=20 等价，参数悬停显示实际计时）；支持 depth（3–10 秒限时映射）/ movetime（1–60 秒）两种预算，崩溃自动重启，FEN 异常时裸局面重试。
+- **稳健运行**：单实例锁防重复启动；识别队列有界（处理跟不上时丢旧帧，内存与延迟可控）；结算画面/异常遮挡 latch 防误判卡死；ONNX/OpenCV 线程限流避免占满 CPU；默认每 30 分钟自动拉起新进程清理内存/线程；启动阶段写 `[startup]` 耗时日志。
 - **窗口可自由缩放并记忆位置**：自动避开顶部置顶工具栏与底部停靠栏。
 - **双主题、棋盘皮肤切换、己方颜色锁定、手动刷新/重定位**等 UI 功能。
+- **配置分离**：仓库内 `app/json/game_config.json` 是只读默认值，运行时改动写入 `%APPDATA%\ChessHelper\game_config.json`，不污染 git。
 
 ---
 
@@ -65,9 +66,9 @@ cd D:\Doubao\chess-helper-app
 .\.venv\Scripts\python.exe -u app\main.py
 ```
 
-启动可能需要几十秒（机器繁忙时更久），窗口出现后会自动定位棋盘并开始分析。
+启动通常只需几秒（高负载时可能更久），窗口出现后会自动定位棋盘并开始分析。重复双击不会开出第二个实例（会提示已在运行）。
 
-> 排查问题时建议带日志重定向启动，见 [`docs/AI_HANDOFF.md` §4.1](docs/AI_HANDOFF.md)。
+> 排查问题时建议带日志重定向启动，见 [`docs/AI_HANDOFF.md` §4.1](docs/AI_HANDOFF.md)。配置改的是运行时文件 `%APPDATA%\ChessHelper\game_config.json`（见 [`docs/CONFIG.md` §2](docs/CONFIG.md)）。
 
 ---
 
@@ -76,20 +77,28 @@ cd D:\Doubao\chess-helper-app
 ```
 chess-helper-app/
 ├─ app/
-│  ├─ main.py                 # 入口（OpenCV 线程限制、引擎复制、异常钩子）
+│  ├─ main.py                 # 入口（单实例锁、OpenCV 线程限制、引擎复制、[startup] 计时、异常钩子）
 │  ├─ ui/                     # PySide6 主窗口、棋盘绘制、手动定位器
 │  ├─ chess/                  # 定位、识别、处理器、checker、引擎、截图、配置上下文
 │  ├─ models/                 # JJ/TT ONNX 棋子模型 + 类别映射
-│  ├─ json/game_config.json   # 主配置（运行时会自动改写，见 CONFIG.md）
+│  ├─ json/game_config.json   # 默认配置（只读；运行时改动写 %APPDATA%\ChessHelper\game_config.json）
 │  ├─ themes/                 # 深色/浅色 QSS
-│  ├─ tools/                  # 路径、日志、工具函数
+│  ├─ tools/                  # 路径、日志、单实例锁、工具函数
 │  └─ Pikafish/src/           # 引擎 exe + nnue（需自行下载，git 忽略）
 ├─ docs/                      # AI_HANDOFF.md / CONFIG.md
 ├─ retrain/                   # 模型微调与诊断工作区（文本资产入库，二进制/截图忽略）
+├─ tests/                     # 单元测试（unittest，离线可跑）
+├─ .github/workflows/ci.yml   # GitHub Actions：py_compile + 单元测试
 ├─ demo.gif / demo_2.gif      # 演示动图
 ├─ requirements-windows.txt   # Windows 依赖
 ├─ requirements-windows-lock.txt  # 本机实测版本锁定
 └─ 启动助手.bat
+```
+
+### 运行测试（开发）
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 
 ---
@@ -98,13 +107,14 @@ chess-helper-app/
 
 | 现象 | 处理 |
 |---|---|
-| 双击后很久没窗口 | 启动可能需约 1 分钟（高负载时更慢）；用任务管理器/`Get-CimInstance ... main.py` 确认进程在，不要重复开多个实例 |
+| 双击后很久没窗口 | 正常约 2 秒见窗，高负载时更慢；日志里的 `[startup] ... ms` 可看卡在哪一阶段；用任务管理器/`Get-CimInstance ... main.py` 确认进程在 |
+| 双击后提示"已经在运行" | 单实例锁生效：已有助手窗口（可能在托盘/后面），关掉旧的再启动，避免多开抢引擎 |
 | 提示未检测到游戏窗口 | 确认 JJ象棋小程序窗口标题为「JJ象棋」且未最小化；微信宿主窗口合并时稍等自动打分匹配 |
 | 提示还没有开始对局 | 进入实际对局棋盘，不要停在大厅/结算页 |
 | 棋盘偏移、裁掉一排/一列 | 窗口移动后会自动重标定；仍异常则用菜单「重新定位」手动框选，或删除 `game_config.json` 中 `JJ.regions` 后重启 |
 | 窗口被顶部栏挡住/缩不回去 | 拖动窗口边缘可自由缩放；位置异常时删除 `%APPDATA%\ChessHelper\window_state.json` 重启 |
 | 卡顿、CPU 占满 | 已限制 ONNX/OpenCV 线程；确认没有多开实例；必要时用 py-spy 采样（AI_HANDOFF §4.5），并留意 OEM 性能模式弹窗 |
-| 引擎不出着法 | 检查 `app\Pikafish\src\pikafish.exe` 与 `pikafish.nnue` 是否齐全；depth 模式实际为 3–10 秒时间预算，可在参数菜单切 movetime |
+| 引擎不出着法 | 检查 `app\Pikafish\src\pikafish.exe` 与 `pikafish.nnue` 是否齐全；depth 模式实际为 3–10 秒时间预算（默认 movetime 8000 = 8 秒），可在参数菜单切换/悬停查看实际耗时 |
 | 想看详细日志 | 文件日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`；DEBUG/print 需重定向 stdout 启动 |
 
 更多细节见 [`docs/AI_HANDOFF.md`](docs/AI_HANDOFF.md) 与 [`docs/CONFIG.md`](docs/CONFIG.md)。

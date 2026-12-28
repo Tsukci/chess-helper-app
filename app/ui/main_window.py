@@ -302,6 +302,7 @@ class MainWindow(QMainWindow):
         self.param_label.setObjectName("paramLabel")
         # 移除内联样式，使用主题样式表
         self.param_label.setStyleSheet("")
+        self._update_param_hint()
         param_layout.addWidget(self.param_label)
         
         self.increase_btn = QPushButton("+")
@@ -412,10 +413,19 @@ class MainWindow(QMainWindow):
             print(f"自动检测平台失败: {e}")
 
     
+    def _update_param_hint(self):
+        """悬停提示：说明当前参数实际对应的思考时间（depth 会换算成限时预算）。"""
+        try:
+            from app.chess.engine import describe_engine_budget
+            self.param_label.setToolTip(describe_engine_budget(context.get_engine_params()))
+        except Exception:
+            pass
+
     def on_engine_param_changed(self, param):
         """处理引擎参数改变"""
         self.engine_params["goParam"] = param
         self.param_label.setText(self.engine_params[param])
+        self._update_param_hint()
         context.update_engine_params(self.engine_params)
 
     def on_increase_param(self):
@@ -436,6 +446,7 @@ class MainWindow(QMainWindow):
         
         # 更新显示
         self.param_label.setText(str(param_value))
+        self._update_param_hint()
 
     def on_decrease_param(self):
         """减少参数值"""
@@ -455,6 +466,7 @@ class MainWindow(QMainWindow):
         
         # 更新显示
         self.param_label.setText(str(param_value))
+        self._update_param_hint()
 
     def on_start(self):
         """开始/停止按钮事件"""
@@ -852,6 +864,7 @@ class MainWindow(QMainWindow):
         
         self.engine_params["goParam"] = param
         self.param_label.setText(self.engine_params[param])
+        self._update_param_hint()
         context.update_engine_params(self.engine_params)
 
     def show_board_menu(self):
@@ -929,6 +942,9 @@ class MainWindow(QMainWindow):
 
     def _auto_restart(self):
         """定时清理重启：拉起一个新进程，再让当前进程正常退出。"""
+        from app.tools.single_instance import release_instance_lock, acquire_instance_lock
+        # 单实例锁：新进程启动时也会抢同一把锁，必须先释放；若拉起失败再抢回来
+        release_instance_lock()
         try:
             script = os.path.abspath(sys.argv[0])
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -939,6 +955,7 @@ class MainWindow(QMainWindow):
             subprocess.Popen(args, cwd=root, creationflags=flags, close_fds=True)
             print("定时清理重启：已拉起新进程，旧进程退出", flush=True)
         except Exception as e:
+            acquire_instance_lock()
             print(f"定时清理重启失败: {e}", flush=True)
             return
         self.on_exit()
@@ -1065,6 +1082,11 @@ class MainWindow(QMainWindow):
         
         # 记住当前窗口位置和大小
         self._save_window_state()
+        # 关闭窗口（右上角 X）也保存配置，保持与“退出”按钮一致
+        try:
+            context.save_config()
+        except Exception as e:
+            print(f"保存配置失败: {e}")
         
         super().closeEvent(event)
 
@@ -1446,12 +1468,12 @@ class ManualPositioner(QObject):
             print(f"棋盘尺寸过小: {width}x{height}")
             return False
         
-        # 创建棋盘区域配置（使用x, y, width, height格式）
+        # 创建棋盘区域配置（与自动定位一致，使用 left/top/width/height 键，供 mss 截图与后续定位复用）
         board_region = {
-            'x': x,
-            'y': y,
-            'width': width,
-            'height': height
+            'left': int(x),
+            'top': int(y),
+            'width': int(width),
+            'height': int(height)
         }
         
         try:

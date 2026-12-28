@@ -14,6 +14,11 @@ from app.chess.hash_checker import filter_stable_frame
 logger = get_logger(__name__)
 
 
+# 识别队列上限：处理速度跟不上 5.5 帧/秒的截图速度时，丢弃最旧未处理帧，
+# 避免队列无限积压（每帧约 2 MB）造成内存上涨和推荐延迟越来越大。
+MAX_PENDING_FRAMES = 4
+
+
 def _int_region(region):
     """mss.grab 要求坐标为整数，把区域 dict 统一四舍五入转 int，避免 float 报错"""
     if not region:
@@ -28,7 +33,7 @@ class ChessCaptureManager:
         self.context = context
         self.manual_trigger = False  # 手动触发标志
         self.stop_event = threading.Event() # 整个截图流程的停止事件
-        self.process_queue = queue.Queue()  # 存放识别任务的队列
+        self.process_queue = queue.Queue(maxsize=MAX_PENDING_FRAMES)  # 存放识别任务的队列（有界）
         self.result_queue = queue.Queue()   # 存放识别和检查结果的队列
         self.worker_threads = processor.start_process_worker(
             self.process_queue, self.result_queue, self.stop_event
@@ -131,14 +136,56 @@ class ChessCaptureManager:
         self.stop_event.clear()  # 重置停止事件
         self.last_capture_time = time.time()  # 重置截图时间
     
+    def _drain_process_queue(self):
+        """丢弃队列中尚未处理的旧帧（停止/入队拥塞时使用）。"""
+        while True:
+            try:
+                self.process_queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self.process_queue.task_done()
+            except ValueError:
+                pass
+
+    def _enqueue_board_frame(self, capture_time, board_screenshot):
+        """把一帧送入识别队列；队列满时丢弃最旧未处理帧，保证低延迟、内存有界。"""
+        dropped = 0
+        while True:
+            try:
+                self.process_queue.put_nowait((capture_time, board_screenshot))
+                break
+            except queue.Full:
+                try:
+                    self.process_queue.get_nowait()
+                    self.process_queue.task_done()
+                    dropped += 1
+                except queue.Empty:
+                    continue
+        if dropped:
+            self._frames_dropped = getattr(self, '_frames_dropped', 0) + dropped
+            if self._frames_dropped <= 3 or self._frames_dropped % 50 == 0:
+                print(f"[capture] 处理跟不上，已丢弃 {self._frames_dropped} 帧旧画面", flush=True)
+
     def stop_capture(self):
         """停止截图任务"""
         self.stop_event.set()
-        # 停止工作线程池
+        # 先清掉积压旧帧，再给工作线程发退出哨兵（队列有界，避免 put 阻塞）
+        try:
+            self._drain_process_queue()
+        except Exception:
+            pass
         for _ in range(3):
-            self.process_queue.put("STOP")
-        self.result_queue.put("STOP")
-        for t in self.worker_threads:
+            try:
+                self.process_queue.put_nowait("STOP")
+            except queue.Full:
+                break
+        for _ in range(3):
+            try:
+                self.result_queue.put_nowait("STOP")
+            except queue.Full:
+                break
+        for t in list(self.worker_threads or []):
             t.join(timeout=2)
 
         # 停止重试线程
@@ -173,7 +220,7 @@ class ChessCaptureManager:
         
         # 如果检测到稳定帧，则入队
         if stable_frame is not None:
-            self.process_queue.put((capture_time, board_screenshot))
+            self._enqueue_board_frame(capture_time, board_screenshot)
             # 更新最后截图时间
             self.last_capture_time = time.time()
             return True
@@ -181,32 +228,50 @@ class ChessCaptureManager:
         return False
 
     def _continuous_capture_worker(self, interval=0.18):
-        """连续截图线程：每0.18秒截取一次棋盘，使用稳定帧检测，仅将稳定帧入队"""
-        while not self.stop_event.is_set():
-            try:
-                # 按实时游戏窗口边界换算棋盘区域，窗口移动/缩放后自动跟随
-                board_region = self.board_locator.resolve_current_board_region()
-                if board_region is None:
-                    print("警告：连续截图模式下棋盘区域未配置，跳过本次截图")
-                    time.sleep(interval)
-                    continue
-                
-                capture_time = time.time_ns()
-                with mss.mss() as sct:
+        """连续截图线程：每0.18秒截取一次棋盘送入识别队列（复用 mss 实例减少每帧开销）"""
+        sct = None
+        try:
+            sct = mss.mss()
+        except Exception as e:
+            print(f"[continuous] mss 初始化失败: {e}", flush=True)
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    # 按实时游戏窗口边界换算棋盘区域，窗口移动/缩放后自动跟随
+                    board_region = self.board_locator.resolve_current_board_region()
+                    if board_region is None:
+                        print("警告：连续截图模式下棋盘区域未配置，跳过本次截图")
+                        self.stop_event.wait(interval)
+                        continue
+                    if sct is None:
+                        try:
+                            sct = mss.mss()
+                        except Exception as e:
+                            print(f"[continuous] mss 初始化失败: {e}", flush=True)
+                            self.stop_event.wait(interval)
+                            continue
+
+                    capture_time = time.time_ns()
                     board_screenshot = sct.grab(_int_region(board_region))
-                
-                # 连续模式每帧入队：皮肤光环/标记呼吸动画会让整图哈希持续波动，
-                # 稳定门会饿死识别线程；增量识别缓存保证静止画面开销极低
-                self._dbg_n = getattr(self, '_dbg_n', 0) + 1
-                if self._dbg_n % 30 == 1:
-                    print(f"[continuous] region={board_region}", flush=True)
-                self.process_queue.put((capture_time, board_screenshot))
-                self.last_capture_time = time.time()
-                
-                time.sleep(interval)
-            except Exception as e:
-                print(f"[continuous] 捕获异常: {e}")
-                time.sleep(interval)
+
+                    # 连续模式每帧入队：皮肤光环/标记呼吸动画会让整图哈希持续波动，
+                    # 稳定门会饿死识别线程；增量识别缓存保证静止画面开销极低
+                    self._dbg_n = getattr(self, '_dbg_n', 0) + 1
+                    if self._dbg_n % 30 == 1:
+                        print(f"[continuous] region={board_region}", flush=True)
+                    self._enqueue_board_frame(capture_time, board_screenshot)
+                    self.last_capture_time = time.time()
+
+                    self.stop_event.wait(interval)
+                except Exception as e:
+                    print(f"[continuous] 捕获异常: {e}")
+                    self.stop_event.wait(interval)
+        finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
 
     def _on_retry_capture(self, message):
         """

@@ -1,7 +1,7 @@
 # 配置文件与路径说明（CONFIG）
 
 > 适用项目：chess-helper-app（JJ象棋 / 天天象棋 微信小程序 AI 助手，Windows 本机 fork）
-> 最后核对：2026-12-26。代码以 `app/` 下当前版本为准；本文档中的行号可能随修改漂移，优先按函数名/字段名检索。
+> 最后核对：2026-12-28。代码以 `app/` 下当前版本为准；本文档中的行号可能随修改漂移，优先按函数名/字段名检索。
 
 ---
 
@@ -9,7 +9,8 @@
 
 | 文件 / 目录 | 位置 | 是否入库 | 作用 |
 |---|---|---|---|
-| 主配置 | `app/json/game_config.json` | ✅ 已跟踪（含本机校准值，见 §2） | 平台、棋盘坐标/区域、引擎参数、主题、重启间隔等全部设置 |
+| 默认配置 | `app/json/game_config.json` | ✅ 已跟踪 | **只读的出厂默认值**：平台、棋盘坐标/区域、引擎参数、主题、重启间隔等（含本机校准值，见 §2） |
+| 运行时配置 | `%APPDATA%\ChessHelper\game_config.json`（本机 `C:\Users\31118\AppData\Roaming\ChessHelper\game_config.json`） | ❌ 运行时生成 | 用户实际改动（主题/皮肤/引擎参数/平台切换/窗口定位写入的区域）落在这里；启动时叠加在默认配置之上，`save_config()` 只改写这个文件 |
 | 日志配置 | `app/json/log_config.json` | ✅ | 日志级别、轮转、格式 |
 | 棋子模型 | `app/models/jj_piece_model.onnx`、`tt_piece_model.onnx` | ✅ | ONNX 棋子分类模型（JJ 为微调版，约 8.7 MB/个） |
 | 类别映射 | `app/models/jj_piece_map.json`、`tt_piece_map.json` | ✅ | 模型输出下标 → 棋子字符 |
@@ -24,9 +25,16 @@
 
 ---
 
-## 2. `app/json/game_config.json` 逐项说明
+## 2. `game_config.json` 逐项说明
 
-文件为 UTF-8 JSON，应用启动时读取，运行中通过 `ChessContext.save_config()` **原子覆写**（先写 `.tmp` 再 `os.replace`）。
+**两份文件、叠加生效（2026-12-28 起）**：
+- 仓库里的 `app/json/game_config.json` 是**出厂默认配置**（只读；记录本机 2520×1680、175% DPI、JJ 窗口在右侧的校准值，作为参考）。
+- 运行时实际生效的是 **`%APPDATA%\ChessHelper\game_config.json`**：`ChessContext.save_config()` 把当前全部设置原子写入（先写 `.tmp` 再 `os.replace`）到这里；`load_config()` / `_read_config_file()` 先读仓库默认，再用 `merge_config()` 把运行时文件按字段覆盖上去（平台块 `JJ`/`TT` 按子字段合并）。
+- 首次运行（或删除运行时文件后）等价于直接使用仓库默认值；之后改主题/参数/定位区域再也不会污染 `git diff`。
+- **手动改配置**：先退出助手，改 `%APPDATA%\ChessHelper\game_config.json`（若该文件不存在，说明还没改过设置，直接启动一次再退出即可生成）；想恢复出厂默认就删掉该文件重启。
+- 注意：`ManualPositioner` 手动两点定位写入的 `regions.board` 与自动定位一致，键为 `left/top/width/height`（2026-12-28 修复了旧版写成 `x/y` 的 bug）。
+
+文件为 UTF-8 JSON，应用启动时读取，运行中通过 `ChessContext.save_config()` **原子覆写**。
 因此：**手动改文件前先退出助手**，否则退出/设置变更时会被内存中的旧配置覆盖。
 
 当前仓库内版本是 2026-12-26 本机（2520×1680 物理分辨率、175% DPI、JJ 窗口位于屏幕右侧）校准后的值，可作为参考；换机器/分辨率/窗口布局后以自动标定结果为准（见 §4）。
@@ -43,7 +51,7 @@
   "theme": "dark",
   "side_lock": "auto",
   "auto_restart_minutes": 30.0,
-  "engine_params": { "movetime": "3000", "depth": "20", "goParam": "depth" }
+  "engine_params": { "movetime": "8000", "depth": "20", "goParam": "movetime" }
 }
 ```
 
@@ -55,7 +63,7 @@
 | `board_index` | int | `0..n`，缺省 0 | **助手自身棋盘展示区**使用的底图皮肤索引（`board_display.py::next_board`），不影响 JJ 游戏画面识别；当前为 2 |
 | `theme` | string | `"dark"` / `"light"`，缺省 `light` | 助手界面 QSS 主题（`app/themes/`） |
 | `side_lock` | string | `"auto"` / `"red"` / `"black"`，缺省 `auto` | 己方执子颜色锁定。`auto` 自动判断；手动指定后用于轮次/着法方向判定（`context.py`、`main_window.py::on_side_selected`） |
-| `auto_restart_minutes` | number | `30.0`；`<= 0` 关闭 | 定时清理重启间隔（分钟）。到点后 `main_window.py::_auto_restart` 用 detached 新进程拉起 `.venv\Scripts\python.exe -u <app\main.py>`，再正常退出旧进程。测试时可临时改成 `0.4` 验证，验证后改回 30 |
+| `auto_restart_minutes` | number | `30.0`；`<= 0` 关闭 | 定时清理重启间隔（分钟）。到点后 `main_window.py::_auto_restart` 用 detached 新进程拉起 `.venv\Scripts\python.exe -u <app\main.py>`，再正常退出旧进程（重启前会先释放单实例锁，拉起失败会重新抢回锁）。测试时可临时改成 `0.4` 验证，验证后改回 30 |
 | `engine_params` | object | 见 §2.3 | Pikafish UCI 分析参数（字符串值，UI 加减按钮直接改） |
 
 ### 2.2 `JJ` / `TT` 平台块
@@ -102,22 +110,23 @@
 ### 2.3 `engine_params`
 
 ```json
-"engine_params": { "movetime": "3000", "depth": "20", "goParam": "depth" }
+"engine_params": { "movetime": "8000", "depth": "20", "goParam": "movetime" }
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。UI 参数菜单可切换（`main_window.py` 约 273–284、843–855 行） |
+| `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。UI 参数菜单可切换（`main_window.py` 约 273–284、843–855 行）。**默认 `"movetime"`（2026-12-28 起）** |
 | `depth` | 深度值（UCI `go depth N` 的意图值），UI 加减范围约 2–200 |
-| `movetime` | 时间预算毫秒，UI 加减范围约 2000–20000 |
+| `movetime` | 时间预算毫秒，UI 加减范围约 2000–20000；默认 `8000`（8 秒） |
 
-**重要实现细节（`app/chess/engine.py` 约 242–256 行）**：Pikafish 在同时给 depth 时会忽略 movetime，而无界深搜在复杂局面可能超过 35 秒读超时，所以当 `goParam="depth"` 时，程序会把深度意图**换算成有界时间预算**：
+**实现细节（`app/chess/engine.py::resolve_go_command`）**：Pikafish 在同时给 depth 时会忽略 movetime，而无界深搜在复杂局面可能超过 35 秒读超时，所以 `goParam="depth"` 时程序会把深度意图**换算成有界时间预算**：
 
 ```
-实际 movetime(ms) = clamp(depth * 400, 3000, 10000)
+goParam="depth"  → 实际 movetime(ms) = clamp(depth * 400, 3000, 10000)
+goParam="movetime" → 直接使用 movetime（限制在 1000–60000 ms；非法值回退 8000）
 ```
 
-即 depth=20 → 8000 ms；depth ≥ 25 都封顶 10000 ms。想要更长/更短的固定思考时间，请把 `goParam` 切成 `movetime` 直接调毫秒。引擎崩溃时会自动重启并重试一次（`engine.py` 约 267–272 行）；FEN/历史着法不一致导致 Pikafish 静默挂死时，会退化为裸局面重试（约 274 行之后）。
+即 depth=20 → 8000 ms；depth ≥ 25 都封顶 10000 ms。**新默认 `movetime=8000` 与原 `depth=20` 的实际耗时相同**，只是界面显示真实毫秒数、不再有"深度很深"的错觉；鼠标悬停在参数数字上会显示 tooltip 说明实际计时（`describe_engine_budget`）。想要更长/更短的固定思考时间，用 UI 切到 movetime 调毫秒即可。引擎崩溃时会自动重启并重试一次（`engine.py` 约 267–272 行）；FEN/历史着法不一致导致 Pikafish 静默挂死时，会退化为裸局面重试（约 274 行之后）。
 
 ---
 
@@ -147,8 +156,8 @@
 2. 启动助手，等待自动定位（首次可能要几十秒，见 AI_HANDOFF §7「启动慢」）。
 3. 若棋盘区域偏移/裁切：
    - 优先什么都不改——`_detect_jj_grid()` 会按当前窗口实时格线自标定，窗口移动缩放也会跟随；
-   - 仍失败：在助手菜单点「重新定位」，按提示手动框选棋盘两个角（`ManualPositioner`），结果写入 `regions.board`；
-   - 想彻底清掉旧标定：退出助手后把 `game_config.json` 中 `JJ.regions` / `JJ.board_coords` 清空或删掉整个 `JJ` 块（代码有缺省兜底，但建议保留结构），再启动。
+   - 仍失败：在助手菜单点「重新定位」，按提示手动框选棋盘两个角（`ManualPositioner`），结果写入运行时配置的 `regions.board`（`left/top/width/height`）；
+   - 想彻底清掉旧标定：退出助手后删除 `%APPDATA%\ChessHelper\game_config.json`（回到仓库默认配置）；或只改其中的 `JJ.regions` / `JJ.board_coords`（不要改 `app/json/game_config.json`，那是出厂默认）。
 4. 若 DPI 缩放或显示器改变：确认 Windows 显示缩放为固定值；助手窗口位置/大小记忆在 `window_state.json`，异常时删除该文件即可恢复默认布局。
 5. 引擎找不到：按 §6 放置 `pikafish.exe` + `pikafish.nnue`。
 
@@ -214,16 +223,20 @@
 cd D:\Doubao\chess-helper-app
 
 # 改完配置后重启助手（先停旧实例，命令见 AI_HANDOFF §4）
-# 例如关闭 30 分钟自动重启：把 app/json/game_config.json 中
-#   "auto_restart_minutes": 0
-# （必须在助手退出状态下改，避免被覆盖）
+# 配置文件为运行时文件（先退出助手再改）：
+notepad "$env:APPDATA\ChessHelper\game_config.json"
+# 例如关闭 30 分钟自动重启：把 "auto_restart_minutes" 改成 0
+# 想恢复出厂默认：删除该运行时文件后重启（下次保存会重新生成）
 
 # 查看今天的文件日志（实时跟随）
 Get-Content "$env:USERPROFILE\Library\Logs\chess-helper-app\chess_helper_$(Get-Date -Format yyyyMMdd).log" -Wait -Tail 30
 
-# 带 stdout/stderr 重定向启动（才能看到 print/DEBUG 与自动重启日志）
+# 带 stdout/stderr 重定向启动（才能看到 print/DEBUG、[startup] 启动耗时与自动重启日志）
 Start-Process -FilePath ".venv\Scripts\python.exe" `
   -ArgumentList "-u app\main.py" -WorkingDirectory "D:\Doubao\chess-helper-app" `
   -RedirectStandardError "gui_err.log" -RedirectStandardOutput "gui_out.log" `
   -WindowStyle Hidden
+
+# 运行单元测试（38 个，离线）
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```

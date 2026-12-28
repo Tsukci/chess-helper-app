@@ -11,6 +11,18 @@ from enum import Enum, auto
 
 logger = get_logger(__name__)
 
+
+def map_grid_centers(x_array, y_array, width, height, pad=0):
+    """把 800x900 画布上的 board_coords 映射到实际棋盘图像像素坐标。
+
+    格点是 800x900 虚拟画布上的线性比例：x 按实际宽度、y 按实际高度线性缩放，
+    再加边界填充偏移 ``pad``。返回 (x_centers, y_centers) 两个整数列表。
+    """
+    xs = [int(round(x / 800.0 * width)) + pad for x in x_array]
+    ys = [int(round(y / 900.0 * height)) + pad for y in y_array]
+    return xs, ys
+
+
 class RecognitionErrorType(Enum):
     COVERED = auto()          # 动画遮挡
     LOW_CONFIDENCE = auto()   # 置信度低
@@ -36,7 +48,7 @@ class ChessRecognizer:
         self.last_board_array = None
         self.last_marker_coords = []  # 缓存标记位置
 
-    def preprocess_image(self, img_origin):
+    def preprocess_image(self, img_origin, need_gray=True):
         # img = cv2.imread(img_path)  
         img_np = np.frombuffer(img_origin.bgra, np.uint8).reshape(img_origin.height, img_origin.width, 4)
         img_np = img_np[:, :, :3]  # 去掉 alpha 通道
@@ -49,8 +61,8 @@ class ChessRecognizer:
         resized_img = cv2.resize(img_np, (new_width, new_height), interpolation=cv2.INTER_LANCZOS4)
         # cv2.imwrite('./chess_assistant/app/uploads/图像.png', resized_img)
         # print(f"图片宽高是:{img.shape[1]} x {img.shape[0]}")
-        # 灰度化  
-        gray = cv2.cvtColor(resized_img, cv2.COLOR_BGR2GRAY) 
+        # 灰度化（网格识别路径不需要灰度图，跳过可省一次全图转换）
+        gray = cv2.cvtColor(resized_img, cv2.COLOR_BGR2GRAY) if need_gray else None
         return resized_img, gray
 
 
@@ -119,13 +131,16 @@ class ChessRecognizer:
         last_marker_coords = self.last_marker_coords or []
 
         # 预处理
-        resized_img, gray = self.preprocess_image(img)
+        resized_img, _ = self.preprocess_image(img, need_gray=False)
         resized_img = self._mask_hint_overlay(resized_img)
 
         # 边缘格（首末行/列）的棋子中心估计偏差最大，且裁剪会被图像边界截断，
         # 导致最左/最右兵卒经常漏识别。外扩填充边界并放大边缘裁剪半径，保证整圆入镜。
         pad = 48
         resized_img = cv2.copyMakeBorder(resized_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+
+        # 奶油色圆盘掩码整图只算一次（cv2 位运算），供后续 90 格中心校正/弱格复投复用
+        cream_mask = self._cream_mask(resized_img)
 
         # 固定坐标是按 800x900 画布标定的；这里按实际画布宽高换算。
         # 注意：必须用未填充的原始尺寸换算，再加 pad 偏移；若用填充后尺寸换算，
@@ -135,10 +150,7 @@ class ChessRecognizer:
         # 格点坐标是 800x900 画布上的线性比例：直接按画布宽高线性映射到实际裁剪区。
         # 不再对纵坐标做“上下等边距”的特殊重排——当皮肤把棋盘偏移出经验带时，该重排
         # 会把底排整体上移十余像素，导致将帅/底排棋子被裁偏而判非法。
-        def _y_center(i):
-            return int(round(y_array[i] / 900.0 * h_res)) + pad
-        def _x_center(j):
-            return int(round(x_array[j] / 800.0 * w_res)) + pad
+        x_centers, y_centers = map_grid_centers(x_array, y_array, w_res, h_res, pad)
 
         # 初始化结果数组
         pieceArray = [["-"] * len(x_array) for _ in range(len(y_array))]
@@ -177,12 +189,12 @@ class ChessRecognizer:
         
         for i in range(len(y_array)):
             for j in range(len(x_array)):
-                center_x = _x_center(j)
-                center_y = _y_center(i)
+                center_x = x_centers[j]
+                center_y = y_centers[i]
                 # 左缘两列的标定中心与真实棋子中心常有 10~30px 偏差（皮肤/窗口边距差异），
                 # 用棋子圆盘奶油色占比在 ±24px 内搜索最佳水平中心，避免最左兵卒漏识别。
                 if j in (0, 1):
-                    center_x = self._snap_edge_center(resized_img, center_x, center_y)
+                    center_x = self._snap_edge_center(cream_mask, center_x, center_y)
                 # 计算当前位置的切割半径
                 if j == 0:
                     x_radius = (x_array[j+1] - x_array[j]) // 2
@@ -202,7 +214,7 @@ class ChessRecognizer:
                 # 格点标定与真实棋子中心常差几个像素，偏心的裁剪会让模型把整圆
                 # 读成空格/标记。用格内奶油色圆盘质心把裁剪中心重新对准棋子。
                 center_x, center_y = self._disc_center(
-                    resized_img, center_x, center_y, int((x_radius + y_radius) // 2))
+                    cream_mask, center_x, center_y, int((x_radius + y_radius) // 2))
                 adjusted_center_x = max(cut_radius, min(resized_img.shape[1] - 1 - cut_radius, center_x))
                 adjusted_center_y = max(cut_radius, min(resized_img.shape[0] - 1 - cut_radius, center_y))
                 x1 = adjusted_center_x - cut_radius
@@ -293,10 +305,8 @@ class ChessRecognizer:
                         box = cell_boxes.get((i, j))
                         if box:
                             x1, y1, x2, y2, _ = box
-                            win = resized_img[y1:y2, x1:x2].astype(np.int16)
-                            b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
-                            cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
-                            if float(cream.mean()) > 0.15:
+                            win = cream_mask[y1:y2, x1:x2]
+                            if win.size and cv2.countNonZero(win) / float(win.size) > 0.15:
                                 probs = probs_map[(i, j)]
                                 class_map = self.context.piece_recognizer.class_map
                                 for k in sorted(range(len(probs)), key=lambda t: -probs[t]):
@@ -319,10 +329,8 @@ class ChessRecognizer:
                 if not (pieceArray[i][j] in ('-', '.') or conf_map.get((i, j), 1.0) < 0.65):
                     continue
                 x1, y1, x2, y2, _ = cell_boxes[(i, j)]
-                win = resized_img[y1:y2, x1:x2].astype(np.int16)
-                b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
-                cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
-                if float(cream.mean()) > 0.15:
+                win = cream_mask[y1:y2, x1:x2]
+                if win.size and cv2.countNonZero(win) / float(win.size) > 0.15:
                     weak.append((i, j))
         if weak:
             extra_crops, extra_pos = [], []
@@ -415,20 +423,36 @@ class ChessRecognizer:
         self.last_marker_coords = None
 
     @staticmethod
-    def _disc_center(img, cx, cy, half, max_shift=12):
-        """Recenter a cell crop on the cream disc centroid (clamped small shift)."""
-        h, w = img.shape[:2]
+    def _cream_mask(img):
+        """Build the uint8 (0/255) mask of 'cream disc' pixels in one cv2 pass.
+
+        Equivalent to ``(r>200)&(g>185)&(b>140)&(r-b>40)&(g-b>25)`` on a BGR image.
+        """
+        b, g, r = cv2.split(img)
+        mask = cv2.inRange(r, 201, 255)
+        mask = cv2.bitwise_and(mask, cv2.inRange(g, 186, 255))
+        mask = cv2.bitwise_and(mask, cv2.inRange(b, 141, 255))
+        mask = cv2.bitwise_and(mask, cv2.inRange(cv2.subtract(r, b), 41, 255))
+        mask = cv2.bitwise_and(mask, cv2.inRange(cv2.subtract(g, b), 26, 255))
+        return mask
+
+    @staticmethod
+    def _disc_center(cream_mask, cx, cy, half, max_shift=12):
+        """Recenter a cell crop on the cream disc centroid (clamped small shift).
+
+        ``cream_mask`` is the uint8 mask from :meth:`_cream_mask` for the whole
+        board image (computed once per frame instead of once per cell).
+        """
+        h, w = cream_mask.shape[:2]
         y1, y2 = max(0, cy - half), min(h, cy + half)
         x1, x2 = max(0, cx - half), min(w, cx + half)
         if y2 - y1 < 10 or x2 - x1 < 10:
             return cx, cy
-        win = img[y1:y2, x1:x2].astype(np.int16)
-        b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
-        cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
-        frac = float(cream.mean())
+        win = cream_mask[y1:y2, x1:x2]
+        frac = cv2.countNonZero(win) / float(win.size)
         if not (0.08 < frac < 0.75):
             return cx, cy
-        ys, xs = np.nonzero(cream)
+        ys, xs = np.nonzero(win)
         dx = float(xs.mean()) + x1 - cx
         dy = float(ys.mean()) + y1 - cy
         dx = max(-max_shift, min(max_shift, dx))
@@ -436,19 +460,17 @@ class ChessRecognizer:
         return int(round(cx + dx)), int(round(cy + dy))
 
     @staticmethod
-    def _snap_edge_center(img, cx, cy, span=24, step=8, half=30):
+    def _snap_edge_center(cream_mask, cx, cy, span=24, step=8, half=30):
         """Pick the horizontal offset whose window holds the most disc-cream pixels."""
-        h, w = img.shape[:2]
+        h, w = cream_mask.shape[:2]
         y1, y2 = max(0, cy - half), min(h, cy + half)
         best_cx, best_score = cx, -1.0
         for dx in range(-span, span + 1, step):
             x1, x2 = max(0, cx + dx - half), min(w, cx + dx + half)
             if x2 - x1 < 10 or y2 - y1 < 10:
                 continue
-            win = img[y1:y2, x1:x2].astype(np.int16)
-            b, g, r = win[:, :, 0], win[:, :, 1], win[:, :, 2]
-            cream = (r > 200) & (g > 185) & (b > 140) & (r - b > 40) & (g - b > 25)
-            score = float(cream.mean())
+            win = cream_mask[y1:y2, x1:x2]
+            score = cv2.countNonZero(win) / float(win.size)
             if score > best_score:
                 best_score, best_cx = score, cx + dx
         return best_cx if best_score > 0.10 else cx
@@ -457,17 +479,27 @@ class ChessRecognizer:
         """JJ draws green move-hint dots and bright pink/red rings when a piece
         is selected; they cover discs and empty points and wreck classification.
         Replace those saturated hint colors with a local background estimate."""
-        b = img[:, :, 0].astype(np.int16)
-        g = img[:, :, 1].astype(np.int16)
-        r = img[:, :, 2].astype(np.int16)
-        green = (g > 140) & (g - r > 50) & (g - b > 40)
-        pink = (r > 190) & (r - g > 70) & (b > 60) & (g > 50)
-        mask = (green | pink).astype(np.uint8)
-        if int(mask.sum()) < 20:
+        b, g, r = cv2.split(img)
+        green = cv2.bitwise_and(
+            cv2.inRange(g, 141, 255),
+            cv2.bitwise_and(cv2.inRange(cv2.subtract(g, r), 51, 255),
+                            cv2.inRange(cv2.subtract(g, b), 41, 255)))
+        pink = cv2.bitwise_and(
+            cv2.inRange(r, 191, 255),
+            cv2.bitwise_and(cv2.inRange(cv2.subtract(r, g), 71, 255),
+                            cv2.bitwise_and(cv2.inRange(b, 61, 255),
+                                            cv2.inRange(g, 51, 255))))
+        mask = cv2.bitwise_or(green, pink)
+        if cv2.countNonZero(mask) < 20:
             return img
-        bg = cv2.medianBlur(img, 31)
+        # 全分辨率 medianBlur(31) 单帧约 40–50 ms；缩到 1/4 做中值再放大回去，
+        # 覆盖半径相近但快一个数量级（被替换的只是小块提示点/提示圈）。
+        h, w = img.shape[:2]
+        small = cv2.resize(img, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+        bg_small = cv2.medianBlur(small, 9)
+        bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
         out = img.copy()
-        out[mask > 0] = bg[mask > 0]
+        cv2.copyTo(bg, mask, out)
         return out
 
     def scene_has_pieces(self, img):

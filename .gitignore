@@ -18,8 +18,9 @@ app/images/tiantian/
 !/retrain/**/*.json
 !/retrain/**/*.txt
 
-# Runtime config: intentionally tracked as the calibrated reference for the
-# current Windows/JJ setup. The app rewrites this file at runtime (atomic replace).
+# Default config: tracked as read-only baseline for the current Windows/JJ setup.
+# Runtime overrides are written to %APPDATA%\ChessHelper\game_config.json and
+# no longer touch this file (see docs/CONFIG.md §2).
 # app/json/game_config.json
 
 # Local one-off debug artifacts at repo root (scratch screenshots / scripts)

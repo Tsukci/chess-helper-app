@@ -703,19 +703,19 @@ def start_process_worker(process_queue, result_queue, stop_event=None):
 
     def result_sort_worker():
         # 按时间戳给结果排序
-        while True:
-            if stop_event and stop_event.is_set():
-                break
+        # 等待用带超时的 wait：停止时能及时退出，避免每次"停止/再开始"残留一条
+        # 永久阻塞在 Condition.wait() 上的旧线程。
+        while not (stop_event and stop_event.is_set()):
             try:
                 with result_lock:
                     if not result_dict:
-                        result_ready.wait()
-                        if stop_event and stop_event.is_set():
-                            return
+                        result_ready.wait(timeout=0.5)
+                    if not result_dict:
+                        continue
                     # 按时间戳排序，最早的最先处理
                     earliest_time = min(result_dict.keys())
                     process_result = result_dict.pop(earliest_time)
-                    result_queue.put(process_result)
+                result_queue.put(process_result)
             except Exception as e:
                 logger.error(f"排序工作线程异常(已恢复): {e}")
                 time.sleep(0.2)

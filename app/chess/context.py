@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import logging
@@ -7,6 +8,36 @@ from datetime import datetime
 from threading import Lock
 from app.tools import utils
 from app.chess.history import MoveHistory 
+
+# 引擎参数的出厂默认值（首次运行 / 配置缺省时使用）。
+# 2026-12-28 起默认用 movetime 8000ms：与原来 depth=20 换算后的 8 秒预算等价，
+# 但界面上显示的是真实毫秒数，不再让人误以为 depth=20 会深搜很久。
+DEFAULT_ENGINE_PARAMS = {"movetime": "8000", "depth": "20", "goParam": "movetime"}
+
+# 运行时配置（用户改动、本机标定）写到用户数据目录，仓库内的 game_config.json
+# 仅作为只读的出厂默认值，避免本机像素标定污染 git diff。
+RUNTIME_CONFIG_FILENAME = "game_config.json"
+
+
+def merge_config(default_cfg: dict, runtime_cfg: dict) -> dict:
+    """把运行时配置叠加到仓库默认配置上（返回新 dict，不修改入参）。
+
+    - 顶层标量 / engine_params：运行时值整体覆盖默认值；
+    - 平台块（JJ / TT）：按字段合并，运行时有哪个字段就覆盖哪个字段；
+    - 运行时为 None 的字段忽略。
+    """
+    merged = copy.deepcopy(default_cfg or {})
+    for key, value in (runtime_cfg or {}).items():
+        if value is None:
+            continue
+        if key in ("JJ", "TT") and isinstance(value, dict) and isinstance(merged.get(key), dict):
+            for sub_key, sub_value in value.items():
+                if sub_value is not None:
+                    merged[key][sub_key] = copy.deepcopy(sub_value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
 
 def setup_logging():
     """初始化日志系统"""
@@ -141,45 +172,92 @@ class ChessContext:
         # 在锁外保存配置
         self.save_config()
 
+    def _runtime_config_path(self) -> str:
+        """运行时配置（用户数据目录）的完整路径"""
+        return utils.app_data_path(RUNTIME_CONFIG_FILENAME)
+
+    def _read_config_file(self) -> dict:
+        """读取 仓库默认配置 + 用户数据目录运行时配置，并合并返回。"""
+        default_cfg = {}
+        try:
+            with open(utils.resource_path("json", "game_config.json"), "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                default_cfg = loaded
+        except FileNotFoundError:
+            logger.error("默认配置文件不存在: app/json/game_config.json")
+        except (json.JSONDecodeError, OSError) as e:
+            logger.error(f"Error loading default config: {e}")
+
+        runtime_cfg = {}
+        runtime_path = self._runtime_config_path()
+        if os.path.exists(runtime_path):
+            try:
+                with open(runtime_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    runtime_cfg = loaded
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning(f"运行时配置读取失败，回退到默认配置: {e}")
+
+        return merge_config(default_cfg, runtime_cfg)
+
     def load_config(self):
-        """从配置文件加载所有设置"""
+        """从配置文件加载所有设置（会保留已创建的 Platform/识别器实例，避免重复加载模型）"""
         try:
             logger.info("开始加载配置文件...")
-            with open(utils.resource_path("json", "game_config.json"), "r") as f:
-                config = json.load(f)
-                
-            # 初始化平台
-            self._platforms = {}
+            config = self._read_config_file()
+
+            # 初始化平台：复用已有 Platform 对象（保留其 piece_recognizer，避免重复创建 ONNX 会话）
+            old_platforms = self._platforms
+            new_platforms = {}
             for platform_name, game_config in config.items():
-                if platform_name in ['TT', 'JJ']:
-                    self._platforms[platform_name] = Platform(
+                if platform_name not in ('TT', 'JJ') or not isinstance(game_config, dict):
+                    continue
+                if 'board_coords' not in game_config or 'regions' not in game_config:
+                    continue
+                existing = old_platforms.get(platform_name)
+                if existing is not None:
+                    existing.board_coords = game_config['board_coords']
+                    existing.regions = game_config['regions']
+                    new_platforms[platform_name] = existing
+                else:
+                    new_platforms[platform_name] = Platform(
                         name=platform_name,
                         board_coords=game_config['board_coords'],
                         regions=game_config['regions']
                     )
-            
+            self._platforms = new_platforms
+
+            # 确保默认平台存在（配置缺块时给空结构兜底，避免后续 KeyError）
+            for fallback_name in ('TT', 'JJ'):
+                if fallback_name not in self._platforms:
+                    self._platforms[fallback_name] = old_platforms.get(fallback_name) or Platform(
+                        name=fallback_name,
+                        board_coords={'x': [], 'y': []},
+                        regions={}
+                    )
+
             # 加载引擎参数
             with self._engine_params_lock:
-                self._engine_params = config.get('engine_params', {
-                    "movetime": "3000",
-                    "depth": "20",
-                    "goParam": "depth"
-                }).copy()
-            
+                self._engine_params = dict(
+                    config.get('engine_params', DEFAULT_ENGINE_PARAMS) or DEFAULT_ENGINE_PARAMS
+                )
+
             # 设置当前平台
             self.platform = config.get('platform', 'TT')
+            if self.platform not in self._platforms:
+                self.platform = 'TT'
             logger.info(f"当前平台设置为: {self.platform}")
-            
+
             # 设置分析模式
             self._analysis_mode = config.get('analysis_mode', 'timer')
             logger.info(f"分析模式设置为: {self._analysis_mode}")
-            
-            # 读取棋盘底图索引（直接设置私有字段，避免加载时触发保存）
-            self._board_index = config.get('board_index', 0)
+
             # 读取棋盘底图索引（直接设置私有字段，避免加载时触发保存）
             self._board_index = config.get('board_index', 0)
             logger.info(f"棋盘皮肤索引设置为: {self._board_index}")
-            
+
             # 读取主题
             self._theme = config.get('theme', 'light')
             logger.info(f"主题设置为: {self._theme}")
@@ -194,13 +272,13 @@ class ChessContext:
                 self._auto_restart_minutes = float(config.get('auto_restart_minutes', 30))
             except (TypeError, ValueError):
                 self._auto_restart_minutes = 30.0
-            
-            # 预加载当前平台的模型
+
+            # 预加载当前平台的模型（若该平台已加载过则直接复用）
             _ = self.piece_recognizer
 
             logger.info("模型初始化完成")
-            
-        except (FileNotFoundError, json.JSONDecodeError) as e:
+
+        except Exception as e:
             logger.error(f"Error loading config: {e}")
             # 使用默认值初始化
             self._platforms = {
@@ -216,21 +294,17 @@ class ChessContext:
                 )
             }
             with self._engine_params_lock:
-                self._engine_params = {
-                    "movetime": "3000",
-                    "depth": "20",
-                    "goParam": "depth"
-                }.copy()
+                self._engine_params = dict(DEFAULT_ENGINE_PARAMS)
             self.platform = "TT"
             self._analysis_mode = "timer"
-            
+
             # 预加载默认平台的模型
             _ = self.piece_recognizer
 
             logger.info("模型初始化完成")
-    
+
     def save_config(self):
-        """保存所有配置到文件"""
+        """保存所有配置到用户数据目录的运行时配置文件（原子写入；仓库默认配置不改动）"""
         try:
             logger.info("开始保存配置文件...")
             # 先创建平台配置
@@ -262,12 +336,12 @@ class ChessContext:
             config = utils.convert_to_builtin_type(config)
             
             # 使用原子写入避免文件损坏
-            path = utils.resource_path("json", "game_config.json")
+            path = self._runtime_config_path()
             tmp_path = path + ".tmp"
-            with open(tmp_path, "w") as f:
-                json.dump(config, f, indent=4)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=4, ensure_ascii=False)
             os.replace(tmp_path, path)  # 原子覆盖
-            logger.info("配置文件保存成功")
+            logger.info(f"配置文件保存成功: {path}")
         except Exception as e:
             logger.error(f"Error saving config: {e}")
     

@@ -11,6 +11,59 @@ from app.tools.log_config import get_logger
 
 logger = get_logger(__name__)
 
+# depth 模式换算成有界时间预算（毫秒）的参数：
+# Pikafish 同时收到 depth 与 movetime 时会忽略 movetime，而不设上限的深搜在复杂
+# 局面可能超过 35 秒读超时，表现为"引擎未返回有效着法"，因此统一换算成限时搜索。
+DEPTH_MS_PER_UNIT = 400
+DEPTH_MIN_MOVETIME_MS = 3000
+DEPTH_MAX_MOVETIME_MS = 10000
+MOVETIME_MIN_MS = 1000
+MOVETIME_MAX_MS = 60000
+
+
+def resolve_go_command(engine_params=None) -> Tuple[str, str]:
+    """把界面/配置里的引擎参数解析成实际发送给 Pikafish 的 (go 参数, 值)。
+
+    - ``goParam == "movetime"``：直接使用毫秒数（限制在 1–60 秒）；
+    - ``goParam == "depth"``（或未知/缺省）：把深度意图换算成有界时间预算
+      ``clamp(depth * 400, 3000, 10000)`` 毫秒，例如 depth=20 → movetime 8000；
+    - 非法数值回退到安全默认值，绝不把坏字符串发给引擎。
+    """
+    params = engine_params or {}
+    go_param = params.get('goParam') or 'depth'
+    if go_param not in ('depth', 'movetime'):
+        go_param = 'depth'
+
+    if go_param == 'depth':
+        try:
+            depth = int(params.get('depth', 20) or 20)
+        except (TypeError, ValueError):
+            return 'movetime', '5000'
+        budget = max(DEPTH_MIN_MOVETIME_MS, min(DEPTH_MAX_MOVETIME_MS, depth * DEPTH_MS_PER_UNIT))
+        return 'movetime', str(budget)
+
+    try:
+        ms = int(params.get('movetime', 8000) or 8000)
+    except (TypeError, ValueError):
+        ms = 8000
+    ms = max(MOVETIME_MIN_MS, min(MOVETIME_MAX_MS, ms))
+    return 'movetime', str(ms)
+
+
+def describe_engine_budget(engine_params=None) -> str:
+    """给界面用的可读说明，例如 ``depth 20 → 实际计时 8.0 秒（3–10 秒）``。"""
+    params = engine_params or {}
+    param, value = resolve_go_command(params)
+    try:
+        seconds = int(value) / 1000.0
+    except (TypeError, ValueError):
+        seconds = 0.0
+    raw_go = params.get('goParam') or 'depth'
+    if raw_go == 'depth':
+        return f"depth {params.get('depth', '20')} → 实际计时 {seconds:.1f} 秒（3–10 秒）"
+    return f"实际计时 {seconds:.1f} 秒"
+
+
 class ChessEngine:
     """中国象棋引擎类，封装了与Pikafish引擎的交互"""
     
@@ -239,21 +292,7 @@ class ChessEngine:
             if fen:
                 fen_string = fen + ' ' + ('w' if side else 'b')
             engine_params = context.get_engine_params()
-            param = engine_params.get('goParam', 'depth')
-            value = engine_params.get(param, '20')
-            if not param or not value:
-                param = 'depth'
-                value = '20'
-            if param == 'depth':
-                # Pikafish ignores movetime when depth is present, so an unbounded
-                # deep search can exceed the 35s read timeout on complex positions
-                # and surface as "engine returned no valid move". Convert the depth
-                # intent into a bounded time budget (3-10s) instead.
-                try:
-                    budget = max(3000, min(10000, int(value) * 400))
-                except (TypeError, ValueError):
-                    budget = 5000
-                param, value = 'movetime', str(budget)
+            param, value = resolve_go_command(engine_params)
 
             if display_callback:
                 display_callback(Message(MessageType.STATUS, MessageContent.ENGINE_THINKING))
