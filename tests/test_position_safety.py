@@ -15,7 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.chess.engine import ChessEngine
-from app.chess.processor import ChessProcess, opponent_king_attacked
+from app.chess.processor import ChessProcess, opponent_king_attacked, pawn_positions_valid
 
 
 def empty_board():
@@ -302,6 +302,39 @@ class TestEngineRejectedFens(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertIn(fen + " w", eng._rejected_fens)
         self.assertFalse(eng.analysis_lock.locked())
+
+
+class TestPawnPositions(unittest.TestCase):
+    """未过河兵/卒只能在偶数列（引擎报 pawn(s) on invalid positions 并退出的实局案例）。"""
+
+    def test_real_rejected_fen_is_implausible(self):
+        # 实局新开局过渡帧：黑卒出现在 (3,3) 奇数列 → Pikafish 报 BLACK pawn(s) on invalid positions 并退出
+        fen = "rnbakabnr/9/1c5c1/p1pp2p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w"
+        self.assertFalse(ChessProcess._fen_plausible(fen))
+        self.assertFalse(ChessProcess._fen_plausible(fen, side_red=True))
+        # 把那个卒挪回偶数列（真实开局结构）则合法
+        ok = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w"
+        self.assertTrue(ChessProcess._fen_plausible(ok, side_red=True))
+
+    def test_pawn_positions_valid_helper(self):
+        def board_with(**kw):
+            b = [['-'] * 9 for _ in range(10)]
+            for ch, rc in kw.items():
+                for r, c in rc:
+                    b[r][c] = ch
+            return b
+
+        # 合法：黑卒未过河偶数列、过河后任意列；红兵对称
+        self.assertTrue(pawn_positions_valid(board_with(p=[(3, 4), (4, 0)], P=[(6, 2), (5, 8)])))
+        self.assertTrue(pawn_positions_valid(board_with(p=[(5, 3), (9, 1)], P=[(4, 7), (0, 3)])))
+        # 非法：黑卒在奇数列未过河、行 <3；红兵奇数列未过河、行 >6
+        self.assertFalse(pawn_positions_valid(board_with(p=[(3, 3)])))
+        self.assertFalse(pawn_positions_valid(board_with(p=[(4, 1)])))
+        self.assertFalse(pawn_positions_valid(board_with(p=[(2, 2)])))
+        self.assertFalse(pawn_positions_valid(board_with(P=[(5, 3)])))
+        self.assertFalse(pawn_positions_valid(board_with(P=[(6, 1)])))
+        self.assertFalse(pawn_positions_valid(board_with(P=[(7, 2)])))
+        self.assertTrue(pawn_positions_valid(None) is False)
 
 
 if __name__ == "__main__":

@@ -257,6 +257,28 @@ def opponent_king_attacked(board, by_red: bool) -> bool:
     return False
 
 
+def pawn_positions_valid(board) -> bool:
+    """兵/卒位置是否符合规则（防止识别抖动产出引擎拒绝的 FEN）。
+
+    Pikafish 对「未过河兵/卒在奇数列」直接报 ``BLACK/RED pawn(s) on invalid positions``
+    并退出（2026-12-29 实局新开局过渡帧复现）。规则：
+      * 黑卒（p，向下走）：行 3–9；行 3–4 未过河只能在偶数列（0,2,4,6,8），行 >=5 任意列；
+      * 红兵（P，向上走）：行 0–6；行 5–6 未过河只能在偶数列，行 <=4 任意列。
+    """
+    try:
+        for i, row in enumerate(board):
+            for j, c in enumerate(row):
+                if c == 'p':
+                    if i < 3 or (i <= 4 and j % 2 == 1):
+                        return False
+                elif c == 'P':
+                    if i > 6 or (i >= 5 and j % 2 == 1):
+                        return False
+    except Exception:
+        return False
+    return True
+
+
 @dataclass
 class BoardAnalysisState:
     board_array: Optional[list] = None
@@ -735,6 +757,8 @@ class ChessProcess:
             if len(row) != 9:
                 return False
             board.append(row)
+        if not pawn_positions_valid(board):
+            return False
         counts = {}
         for i, row in enumerate(board):
             for c in row:
