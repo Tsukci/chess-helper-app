@@ -139,7 +139,7 @@ class ValidateMoveTests(unittest.TestCase):
 
 
 class AutoPlayerTests(unittest.TestCase):
-    def _make_player(self, *, state, clicker=None, api=None, enabled=True, active=True, notify=None):
+    def _make_player(self, *, state, clicker=None, api=None, enabled=True, active=True, notify=None, rng=None):
         board_coords = make_coords()
         notify_calls = []
         player = AutoPlayer(
@@ -152,11 +152,16 @@ class AutoPlayerTests(unittest.TestCase):
             clicker_factory=lambda: clicker,
             input_api=api if api is not None else FakeApi(),
             notify=notify or notify_calls.append,
+            rng=rng,
         )
-        player.CLICK_DELAY_SEC = 0.0
-        player.MOVE_SETTLE_SEC = 0.0
-        player.CLICK_HOLD_SEC = 0.0
-        player.BETWEEN_CLICKS_SEC = 0.0
+        player.CLICK_DELAY_MIN_SEC = 0.0
+        player.CLICK_DELAY_MAX_SEC = 0.0
+        player.MOVE_SETTLE_MIN_SEC = 0.0
+        player.MOVE_SETTLE_MAX_SEC = 0.0
+        player.CLICK_HOLD_MIN_SEC = 0.0
+        player.CLICK_HOLD_MAX_SEC = 0.0
+        player.BETWEEN_CLICKS_MIN_SEC = 0.0
+        player.BETWEEN_CLICKS_MAX_SEC = 0.0
         player.RESTORE_DELAY_SEC = 0.0
         player.VERIFY_TIMEOUT_SEC = 0.08
         player.VERIFY_INTERVAL_SEC = 0.01
@@ -206,7 +211,8 @@ class AutoPlayerTests(unittest.TestCase):
         state = {"board": make_board()}
         clicker = FakeClicker()
         player, _ = self._make_player(state=state, clicker=clicker)
-        player.CLICK_DELAY_SEC = 0.05
+        player.CLICK_DELAY_MIN_SEC = 0.05
+        player.CLICK_DELAY_MAX_SEC = 0.05
         self.assertTrue(player.submit("h2e2", True, state["board"]))
         state["board"] = make_board(with_cannon=False)  # 推荐过期：局面已变
         self.assertTrue(player.wait_idle(1.0))
@@ -267,11 +273,51 @@ class AutoPlayerTests(unittest.TestCase):
         state = {"board": make_board()}
         clicker = FakeClicker()
         player, _ = self._make_player(state=state, clicker=clicker)
-        player.CLICK_DELAY_SEC = 0.05
+        player.CLICK_DELAY_MIN_SEC = 0.05
+        player.CLICK_DELAY_MAX_SEC = 0.05
         self.assertTrue(player.submit("h2e2", True, state["board"]))
         player.set_enabled(False)
         time.sleep(0.15)
         self.assertEqual(clicker.clicks, [])
+
+    def test_random_delay_pause_varies_within_range(self):
+        import random
+
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        player, _ = self._make_player(state=state, clicker=clicker, rng=random.Random(20261229))
+        recorded = []
+        player._sleep = lambda s: recorded.append(s)
+        samples = []
+        for low, high in ((0.2, 0.9), (0.08, 0.22), (0.03, 0.06)):
+            # 直接验证区间与随机性（每个区间取 20 次，不应全相同）
+            vals = [player._pause(low, high) for _ in range(20)]
+            self.assertTrue(all(low - 1e-9 <= v <= high + 1e-9 for v in vals), vals)
+            self.assertGreater(len({round(v, 6) for v in vals}), 3, vals)
+            samples.extend(vals)
+        self.assertEqual(recorded, samples)
+
+    def test_click_flow_waits_random_delay_before_clicking(self):
+        import random
+
+        state = {"board": make_board()}
+
+        def on_click(count, _pos):
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        player, _ = self._make_player(state=state, clicker=clicker, rng=random.Random(7))
+        recorded = []
+        player._sleep = lambda s: recorded.append(s)
+        player.CLICK_DELAY_MIN_SEC = 0.3
+        player.CLICK_DELAY_MAX_SEC = 0.6
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 2)
+        # 第一段等待（点击前的随机延迟）必须落在配置区间内
+        self.assertGreaterEqual(recorded[0], 0.3)
+        self.assertLessEqual(recorded[0], 0.6)
 
 
 if __name__ == "__main__":

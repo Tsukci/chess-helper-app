@@ -13,11 +13,14 @@
   * 校验起点棋子属于我方、目标点不是己方棋子；
   * 校验两个点击点都落在游戏窗口上（被遮挡时先尝试把游戏窗口提到前台，
     仍不行则放弃）；
-  * 点击后等待识别局面变化；若没变化可重试一次（重试前同样重新校验局面）。
+  * 点击后等待识别局面变化；若没变化可重试一次（重试前同样重新校验局面）；
+  * 每次落子前的等待、两次点击间隔、鼠标停留/按压时长都在给定区间内随机取值，
+    让落子节奏不固定（避免每步间隔一模一样）。
 """
 from __future__ import annotations
 
 import os
+import random
 import threading
 import time
 from typing import Callable, Optional, Sequence, Tuple
@@ -273,10 +276,16 @@ class PynputClicker:
 class AutoPlayer:
     """在后台线程里执行「校验 → 点击起点、终点 → 等待棋盘变化」。"""
 
-    CLICK_DELAY_SEC = 0.25       # 推荐出来先稍等，确保局面/画面稳定
-    MOVE_SETTLE_SEC = 0.06       # 鼠标移到目标点后停留
-    CLICK_HOLD_SEC = 0.04        # 按下到抬起
-    BETWEEN_CLICKS_SEC = 0.12    # 起点与终点两次点击间隔
+    # 以下 *_MIN_SEC / *_MAX_SEC 为随机区间（含端点），每次动作独立取值，
+    # 让落子频率/点击节奏不固定；测试里把区间两端都设为 0 即可完全确定。
+    CLICK_DELAY_MIN_SEC = 0.35    # 推荐出来先稍等，确保局面/画面稳定
+    CLICK_DELAY_MAX_SEC = 1.40
+    MOVE_SETTLE_MIN_SEC = 0.04    # 鼠标移到目标点后停留
+    MOVE_SETTLE_MAX_SEC = 0.09
+    CLICK_HOLD_MIN_SEC = 0.03     # 按下到抬起
+    CLICK_HOLD_MAX_SEC = 0.06
+    BETWEEN_CLICKS_MIN_SEC = 0.08  # 起点（提子）与终点（落子）两次点击间隔，与落子间隔一样随机
+    BETWEEN_CLICKS_MAX_SEC = 0.30
     RESTORE_DELAY_SEC = 0.25     # 点完后等游戏接收，再把光标移回原位
     VERIFY_TIMEOUT_SEC = 3.0     # 等待识别到棋盘变化的最长时间
     VERIFY_INTERVAL_SEC = 0.1
@@ -295,8 +304,10 @@ class AutoPlayer:
         clicker_factory: Optional[Callable[[], object]] = None,
         input_api=None,
         notify: Optional[Callable[[str], None]] = None,
+        rng: Optional[random.Random] = None,
     ):
         self._enabled = bool(enabled)
+        self._rng = rng or random.Random()
         self._active_check = active_check or (lambda: True)
         self._board_provider = board_provider or (lambda: None)
         self._region_provider = region_provider or (lambda: None)
@@ -390,6 +401,22 @@ class AutoPlayer:
     def _sleep(self, seconds: float):
         if seconds and seconds > 0:
             time.sleep(seconds)
+
+    def _pause(self, low: float, high: float, label: str = "") -> float:
+        """在 [low, high] 内随机等一小段（low == high 时退化为固定值）。"""
+        try:
+            low = max(0.0, float(low))
+            high = max(0.0, float(high))
+            if high < low:
+                low, high = high, low
+            seconds = self._rng.uniform(low, high) if high > low else low
+        except Exception:
+            seconds = 0.0
+        if seconds > 0:
+            self._sleep(seconds)
+        if label and seconds > 0:
+            logger.debug(f"自动走子: {label} {seconds:.2f}s")
+        return seconds
 
     def _emit(self, text: str):
         logger.info(text)
@@ -513,7 +540,8 @@ class AutoPlayer:
         board = job["board"]
         if not self._is_active():
             return
-        self._sleep(self.CLICK_DELAY_SEC)
+        delay = self._pause(self.CLICK_DELAY_MIN_SEC, self.CLICK_DELAY_MAX_SEC)
+        logger.info(f"自动走子: {move} 随机等待 {delay:.2f}s 后落子")
 
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             if not self._is_active():
@@ -553,7 +581,9 @@ class AutoPlayer:
                 original = None
             try:
                 self._click(clicker, src)
-                self._sleep(self.BETWEEN_CLICKS_SEC)
+                gap = self._pause(self.BETWEEN_CLICKS_MIN_SEC, self.BETWEEN_CLICKS_MAX_SEC)
+                if gap > 0:
+                    logger.info(f"自动走子: {move} 起点→落点随机间隔 {gap:.2f}s")
                 self._click(clicker, dst)
                 self._sleep(self.RESTORE_DELAY_SEC)
                 if original is not None:
@@ -582,9 +612,9 @@ class AutoPlayer:
 
     def _click(self, clicker, point):
         clicker.move_to(int(point[0]), int(point[1]))
-        self._sleep(self.MOVE_SETTLE_SEC)
+        self._pause(self.MOVE_SETTLE_MIN_SEC, self.MOVE_SETTLE_MAX_SEC)
         clicker.press()
-        self._sleep(self.CLICK_HOLD_SEC)
+        self._pause(self.CLICK_HOLD_MIN_SEC, self.CLICK_HOLD_MAX_SEC)
         clicker.release()
 
     def _wait_for_board_change(self, old_board) -> bool:
