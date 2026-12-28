@@ -280,9 +280,11 @@ class MainWindow(QMainWindow):
             game_titles_provider=self._auto_play_game_titles,
             notify=self._auto_play_notify,
         )
-        self._rematch_timer = QTimer(self)
-        self._rematch_timer.timeout.connect(self._rematch_tick)
-        self._rematch_timer.start(1000)
+        self._rematch_stop_event = threading.Event()
+        self._rematch_thread = threading.Thread(
+            target=self._rematch_loop, name="auto-rematch", daemon=True
+        )
+        self._rematch_thread.start()
 
         # 启动时执行一次平台检测（延迟执行以确保窗口完全加载），并强制显示结果，未检测到则开启轮询
         QTimer.singleShot(100, lambda: self.check_platform_change(notify_always=True, schedule_next=True))
@@ -421,12 +423,14 @@ class MainWindow(QMainWindow):
     def _auto_play_notify(self, text):
         message_bus.publish(Message(MessageType.STATUS, text))
 
-    def _rematch_tick(self):
-        """每秒检查一次：结算画面时由自动续局决定是否点击「再来一局」。"""
-        try:
-            self.rematch.tick()
-        except Exception as e:
-            print(f"自动续局检查失败: {e}", flush=True)
+    def _rematch_loop(self):
+        """后台线程：每 1 秒检查一次是否出现「再来一局」按钮（模板匹配较重，不占 UI 线程）。"""
+        while not self._rematch_stop_event.is_set():
+            try:
+                self.rematch.tick()
+            except Exception as e:
+                print(f"自动续局检查失败: {e}", flush=True)
+            self._rematch_stop_event.wait(1.0)
 
     def on_start(self):
         """开始/停止按钮事件"""
@@ -578,7 +582,6 @@ class MainWindow(QMainWindow):
                     # 非棋局画面：清空棋盘并显示提示
                     self.board_display.clear_board()
                     self.update_text(result.content, MessageType.STATUS)
-                    self.rematch.note_settlement()
     
     def close_queue(self):
         """销毁截图线程"""
@@ -948,6 +951,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'manual_positioner'):
             self.manual_positioner.cleanup()
         self.auto_player.shutdown()  # 停止自动走子后台线程，避免退出过程中再点击
+        self._rematch_stop_event.set()  # 停止自动续局检查线程
 
         self.close_queue()
         
@@ -967,6 +971,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'manual_positioner'):
             self.manual_positioner.cleanup()
         self.auto_player.shutdown()
+        try:
+            self._rematch_stop_event.set()
+        except Exception:
+            pass
         self.close_queue()
         
         # 完全退出引擎

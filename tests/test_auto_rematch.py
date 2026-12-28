@@ -10,6 +10,7 @@ from app.tools.utils import resource_path
 
 TEMPLATE_PATH = resource_path("images", "rematch_button.png")
 REGION = {"left": 100, "top": 50, "width": 748, "height": 1362}
+BLANK = None
 
 
 def load_template():
@@ -27,6 +28,10 @@ def make_shot(template_bgr, pos=(226, 1130), size=(748, 1362), bg=(40, 30, 70), 
     h, w = tpl.shape[:2]
     canvas[y:y + h, x:x + w] = tpl
     return canvas
+
+
+def blank_shot(size=(748, 1362)):
+    return np.full((size[1], size[0], 3), 30, dtype=np.uint8)
 
 
 class FakeClock:
@@ -103,8 +108,7 @@ class TestLocateRematchButton(unittest.TestCase):
         self.assertGreater(score, 0.95)
 
     def test_returns_none_on_blank_screen(self):
-        blank = np.full((1362, 748, 3), 30, dtype=np.uint8)
-        self.assertIsNone(locate_rematch_button(blank, self.template, threshold=0.8))
+        self.assertIsNone(locate_rematch_button(blank_shot(), self.template, threshold=0.8))
 
     def test_returns_none_on_none_input(self):
         self.assertIsNone(locate_rematch_button(None, self.template))
@@ -160,6 +164,7 @@ class TestRematchController(unittest.TestCase):
         c.CLICK_COOLDOWN_SEC = 10.0
         c.SLOW_RETRY_SEC = 20.0
         c.MAX_CLICKS_PER_SETTLEMENT = 4
+        c.RESET_AFTER_ABSENT_SEC = 3.0
         c.VISIBLE_RETRY_TIMEOUT_SEC = 0.0
         c.VISIBLE_RETRY_INTERVAL_SEC = 0.0
         c.ACTIVATE_WAIT_SEC = 0.0
@@ -169,15 +174,19 @@ class TestRematchController(unittest.TestCase):
         c.RESTORE_DELAY_SEC = 0.0
         return c
 
-    def test_no_click_without_settlement(self):
-        c = self._make()
-        self.clock.t += 100
-        self.assertIsNone(c.tick())
+    def test_no_click_without_button(self):
+        c = self._make(shot=blank_shot())
+        for _ in range(5):
+            self.clock.t += 10
+            self.assertIsNone(c.tick())
         self.assertEqual(self.clicker.presses, 0)
+        self.assertFalse(c.button_visible)
 
-    def test_requires_confirm_sec_before_click(self):
+    def test_button_requires_confirm_sec(self):
         c = self._make()
-        c.note_settlement()
+        self.clock.t += 100  # 按钮此时才出现
+        self.assertIsNone(c.tick())
+        self.assertTrue(c.button_visible)
         self.clock.t += 1.9
         self.assertIsNone(c.tick())
         self.assertEqual(self.clicker.presses, 0)
@@ -190,7 +199,7 @@ class TestRematchController(unittest.TestCase):
 
     def test_click_coordinates_and_cursor_restore(self):
         c = self._make()
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         result = c.tick()
         th, tw = self.template.shape[:2]
@@ -205,7 +214,7 @@ class TestRematchController(unittest.TestCase):
 
     def test_cooldown_between_clicks_then_slow_retry(self):
         c = self._make()
-        c.note_settlement()
+        c.tick()                                # 发现按钮
         self.clock.t += 2.0
         self.assertIsNotNone(c.tick())          # 第 1 次
         self.clock.t += 9.9
@@ -224,16 +233,15 @@ class TestRematchController(unittest.TestCase):
 
     def test_game_active_resets_state(self):
         c = self._make()
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         self.assertIsNotNone(c.tick())
         c.note_game_active()
-        self.assertFalse(c.settlement_active)
+        self.assertFalse(c.button_visible)
         self.assertEqual(c.clicks_in_settlement, 0)
-        self.clock.t += 100
+        # 即使按钮还在，也需要重新确认 CONFIRM_SEC
+        self.clock.t += 0.5
         self.assertIsNone(c.tick())
-        # 再次结算需要重新等待确认时间
-        c.note_settlement()
         self.clock.t += 1.0
         self.assertIsNone(c.tick())
         self.clock.t += 1.0
@@ -241,40 +249,32 @@ class TestRematchController(unittest.TestCase):
 
     def test_disabled_or_inactive_does_not_click(self):
         c = self._make()
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         self.enabled[0] = False
         self.assertIsNone(c.tick())
-        self.assertFalse(c.settlement_active)   # 关闭时重置
+        self.assertFalse(c.button_visible)      # 关闭时重置
         self.enabled[0] = True
-        c.note_settlement()
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 重新发现按钮
         self.clock.t += 2.0
         self.active[0] = False
         self.assertIsNone(c.tick())
         self.assertEqual(self.clicker.presses, 0)
         self.active[0] = True
 
-    def test_missing_button_does_not_click(self):
-        blank = np.full((1362, 748, 3), 30, dtype=np.uint8)
-        c = self._make(shot=blank)
-        c.note_settlement()
-        self.clock.t += 5.0
-        self.assertIsNone(c.tick())
-        self.assertEqual(self.clicker.presses, 0)
-        self.assertEqual(c.clicks_in_settlement, 0)
-
     def test_no_window_does_not_click(self):
-        c = self._make(window=None)
+        c = self._make()
         c._window_provider = lambda: None
-        c.note_settlement()
         self.clock.t += 5.0
         self.assertIsNone(c.tick())
         self.assertEqual(self.clicker.presses, 0)
+        self.assertFalse(c.button_visible)
 
     def test_blocked_point_activates_then_clicks(self):
         api = FakeApi(blocked=True, foreground=False)
         c = self._make(api=api)
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         result = c.tick()
         self.assertIsNotNone(result)
@@ -284,7 +284,7 @@ class TestRematchController(unittest.TestCase):
     def test_blocked_and_cannot_activate_no_click(self):
         api = FakeApi(blocked=True, foreground=False, activate_ok=False)
         c = self._make(api=api)
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         self.assertIsNone(c.tick())
         self.assertEqual(self.clicker.presses, 0)
@@ -294,10 +294,67 @@ class TestRematchController(unittest.TestCase):
     def test_clicker_failure_does_not_count(self):
         clicker = FakeClicker(fail_on_press=True)
         c = self._make(clicker=clicker)
-        c.note_settlement()
+        c.tick()
         self.clock.t += 2.0
         self.assertIsNone(c.tick())
         self.assertEqual(c.clicks_in_settlement, 0)
+
+    def test_absent_resets_clicks_after_seconds(self):
+        c = self._make()
+        c.tick()
+        self.clock.t += 2.0
+        self.assertIsNotNone(c.tick())          # 点击 1 次
+        self.assertEqual(c.clicks_in_settlement, 1)
+        # 按钮消失（进入新对局）：短暂消失不重置计数
+        self.shot = blank_shot()
+        self.clock.t += 10.0
+        self.assertIsNone(c.tick())             # 第 1 秒（absent_since 起）
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 第 2 秒
+        self.assertEqual(c.clicks_in_settlement, 1)
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 第 3 秒：仍不够（距首次消失 2 秒）
+        self.assertEqual(c.clicks_in_settlement, 1)
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 第 4 秒：距首次消失 3 秒 → 重置
+        self.assertEqual(c.clicks_in_settlement, 0)
+        self.shot = make_shot(self.template)
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 发现
+        self.clock.t += 2.0
+        self.assertIsNotNone(c.tick())
+        self.assertEqual(c.clicks_in_settlement, 1)
+
+    def test_note_game_active_during_io_does_not_block_or_click(self):
+        """回归：后台 tick 做窗口查询/截图时主线程通知"对局开始"不能等锁（会与跨线程窗口消息死锁）。"""
+        import threading
+        import time
+        c = self._make()
+        c.tick()                       # 发现按钮
+        self.clock.t += 2.0            # 已满足确认时间
+        gate = threading.Event()
+        release = threading.Event()
+        orig_shot = self.shot
+
+        def slow_shot(region):
+            gate.set()
+            release.wait(2.0)
+            return orig_shot
+
+        c._shot_fn = slow_shot
+        result = {}
+        th = threading.Thread(target=lambda: result.setdefault("r", c.tick()))
+        th.start()
+        self.assertTrue(gate.wait(2.0))
+        t0 = time.monotonic()
+        c.note_game_active()           # 绝不能被 tick 的 I/O 阻塞
+        dt = time.monotonic() - t0
+        release.set()
+        th.join(3.0)
+        self.assertLess(dt, 0.2)
+        self.assertIsNone(result.get("r"))   # I/O 期间重置 → 本次放弃点击
+        self.assertEqual(self.clicker.presses, 0)
+        self.assertFalse(c.button_visible)
 
     def test_real_template_exists(self):
         self.assertTrue(cv2.imread(TEMPLATE_PATH) is not None)

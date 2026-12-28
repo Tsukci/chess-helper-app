@@ -1,22 +1,30 @@
 """自动续局：结算画面自动点击「再来一局」，让助手可以无人值守连续对局。
 
-触发条件（全部满足才会点击）：
-  1. 自动走子已开启且助手处于运行状态（``enabled_check`` / ``active_check``）；
-  2. 处理器已判定处于结算/非对局画面（``note_settlement``），且持续超过
-     ``CONFIRM_SEC``（等结算动画稳定）；
-  3. 在游戏窗口截图里用模板匹配找到「再来一局」按钮（``locate_rematch_button``，
-     阈值 ``MATCH_THRESHOLD``，按窗口宽度缩放适配）；
-  4. 按钮位置没有被其它窗口遮挡：与自动走子相同的「前台/最上层窗口」校验，
-     不通过时在 ``VISIBLE_RETRY_TIMEOUT_SEC`` 内重试把游戏窗口提到前台，
-     仍失败则本次不点击（绝不向被遮挡的位置点击）。
+判定以「画面里真的出现了『再来一局』按钮」为准，不依赖处理器是否已进入结算锁存：
+实局中结算屏（小棋盘）常表现为 MARKER_MISSING 丢帧循环、并不一定触发结算消息，
+所以直接每 ``SCAN_INTERVAL_SEC`` 秒在游戏窗口截图里模板匹配该按钮。
 
-点击后会冷却 ``CLICK_COOLDOWN_SEC`` 秒（匹配/开局过渡）；同一结算画面最多连续点
-``MAX_CLICKS_PER_SETTLEMENT`` 次，之后放慢到 ``SLOW_RETRY_SEC`` 秒一次，直到看到
-游戏画面恢复（``note_game_active``）或助手停止。
+点击条件（全部满足）：
+  1. 自动走子已开启且助手处于运行状态（``enabled_check`` / ``active_check``）；
+  2. 按钮连续出现超过 ``CONFIRM_SEC``（画面稳定，不是过渡帧）；
+  3. 按钮位置没有被其它窗口遮挡：与自动走子相同的「前台/最上层窗口」校验，
+     不通过时在 ``VISIBLE_RETRY_TIMEOUT_SEC`` 内重试把游戏窗口提到前台，
+     仍失败则本次不点击（绝不向被遮挡的位置点击）；
+  4. 距上次点击超过冷却时间：前 ``MAX_CLICKS_PER_SETTLEMENT`` 次冷却
+     ``CLICK_COOLDOWN_SEC`` 秒，之后放慢到 ``SLOW_RETRY_SEC`` 秒一次。
+
+按钮消失（进入新对局 / 画面切换）持续 ``RESET_AFTER_ABSENT_SEC`` 秒后，尝试计数清零。
+
+并发注意（实局踩坑 2026-12-29）：窗口查询（win32gui EnumWindows + GetWindowText）会跨线程
+给窗口消息（包括本助手自己的 Qt 窗口）。如果后台续局线程在持有锁时做窗口查询，而 Qt 主线程
+处理消息时等这把锁，就会与 WM_GETTEXT 互等形成死锁（实测整个进程静止）。因此本类
+**只在极短的纯内存状态更新时持锁**，窗口查询 / 截图 / 模板匹配 / 点击等 I/O 一律不持锁，
+并用 ``_epoch`` 检测期间是否收到了重置信号。
 """
 from __future__ import annotations
 
 import random
+import threading
 import time
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -58,18 +66,33 @@ def capture_region_bgr(region: dict):
         return None
 
 
+def _to_gray(img):
+    if img is None:
+        return None
+    try:
+        if img.ndim == 2:
+            return img
+        if img.shape[2] == 4:
+            img = img[:, :, :3]
+        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    except Exception:
+        return None
+
+
 def locate_rematch_button(image_bgr, template_bgr, *, threshold: float = 0.80,
                           scales: Sequence[float] = (1.0,)):
-    """在窗口截图中模板匹配「再来一局」按钮。
+    """在窗口截图中模板匹配「再来一局」按钮（灰度匹配，快且抗颜色微差）。
 
     返回 ``(center_x, center_y, score, scale)``（图像内局部坐标）；找不到返回 None。
     ``scales`` 用于窗口尺寸与模板采集时不一致的情况（按窗口宽度比例缩放模板）。
     """
-    if image_bgr is None or template_bgr is None:
+    gray_img = _to_gray(image_bgr)
+    gray_tpl0 = _to_gray(template_bgr)
+    if gray_img is None or gray_tpl0 is None:
         return None
     try:
-        ih, iw = image_bgr.shape[:2]
-        th0, tw0 = template_bgr.shape[:2]
+        ih, iw = gray_img.shape[:2]
+        th0, tw0 = gray_tpl0.shape[:2]
     except Exception:
         return None
     if ih <= 0 or iw <= 0 or th0 <= 0 or tw0 <= 0:
@@ -87,12 +110,12 @@ def locate_rematch_button(image_bgr, template_bgr, *, threshold: float = 0.80,
         if th > ih or tw > iw:
             continue
         if (tw, th) == (tw0, th0):
-            tpl = template_bgr
+            tpl = gray_tpl0
         else:
             interp = cv2.INTER_AREA if s < 1.0 else cv2.INTER_LINEAR
-            tpl = cv2.resize(template_bgr, (tw, th), interpolation=interp)
+            tpl = cv2.resize(gray_tpl0, (tw, th), interpolation=interp)
         try:
-            res = cv2.matchTemplate(image_bgr, tpl, cv2.TM_CCOEFF_NORMED)
+            res = cv2.matchTemplate(gray_img, tpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
         except Exception:
             continue
@@ -105,13 +128,14 @@ def locate_rematch_button(image_bgr, template_bgr, *, threshold: float = 0.80,
 
 
 class RematchController:
-    """结算画面自动点「再来一局」的状态机（线程安全由调用方保证：主线程定时调用）。"""
+    """按钮出现 → 确认稳定 → 校验可见性 → 点击「再来一局」的状态机（线程安全）。"""
 
     TEMPLATE_REF_WIDTH = 748.0        # 采集模板时的游戏窗口宽度（物理像素）
-    CONFIRM_SEC = 2.0                 # 结算画面持续这么久才点（等动画稳定）
+    CONFIRM_SEC = 2.0                 # 按钮需连续出现这么久才点击
     CLICK_COOLDOWN_SEC = 10.0         # 点击后冷却：等匹配/开局过渡
-    MAX_CLICKS_PER_SETTLEMENT = 4     # 同一结算画面最多连续点几次
+    MAX_CLICKS_PER_SETTLEMENT = 4     # 连续快速尝试次数上限
     SLOW_RETRY_SEC = 20.0             # 超过次数后的慢速重试间隔
+    RESET_AFTER_ABSENT_SEC = 3.0      # 按钮消失这么久后认为已离开结算画面
     MATCH_THRESHOLD = 0.80            # 模板匹配阈值
     VISIBLE_RETRY_TIMEOUT_SEC = 2.6   # 被遮挡时尝试置前的总时长
     VISIBLE_RETRY_INTERVAL_SEC = 0.35
@@ -149,68 +173,81 @@ class RematchController:
         self._rng = rng or random.Random()
         self._now = now_fn or time.monotonic
 
+        self._lock = threading.RLock()
         self._template = None          # None=未加载；False=加载失败
         self._clicker = None
-        self._settlement_active = False
-        self._clicks = 0
+        self._seen_since = None        # 按钮连续出现起点（None=当前未看到按钮）
+        self._absent_since = None      # 按钮开始消失的时间（None=当前看得到）
+        self._clicks = 0               # 本轮续局已点击次数
         self._next_click_at = 0.0
+        self._epoch = 0                # 每次重置 +1；tick 用它识别 I/O 期间的重置
+        self._reset_pending = False
         self._last_log_key = ""
         self._last_log_at = 0.0
 
-    # ---------- 状态输入 ----------
-
-    def note_settlement(self):
-        """处理器通知进入/保持在结算（非对局）画面。"""
-        if self._settlement_active:
-            return
-        self._settlement_active = True
-        self._clicks = 0
-        now = self._now()
-        self._next_click_at = now + max(0.0, float(self.CONFIRM_SEC))
-        logger.info(f"自动续局: 检测到结算画面，{self.CONFIRM_SEC:.1f}s 后尝试点击「再来一局」")
+    # ---------- 状态输入（主线程/定时器可调用，绝不长时间阻塞） ----------
 
     def note_game_active(self):
-        """处理器通知看到了有效棋局画面（开局/对局中）。"""
-        if not self._settlement_active and not self._clicks:
-            return
-        if self._clicks:
-            logger.info(f"自动续局: 新对局已开始（结算期间共点击 {self._clicks} 次）")
-        self.reset()
+        """处理器通知看到了有效棋局画面（开局/对局中）：清空续局状态。"""
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._clicks:
+                    logger.info(f"自动续局: 新对局已开始（此前共点击 {self._clicks} 次）")
+                self._reset_locked()
+            finally:
+                self._lock.release()
+        else:
+            # tick 正在做 I/O（不持锁）不会走到这里；万一正巧在状态更新，留给下一轮处理
+            self._reset_pending = True
 
     def reset(self):
-        self._settlement_active = False
+        if self._lock.acquire(timeout=0.2):
+            try:
+                self._reset_locked()
+            finally:
+                self._lock.release()
+        else:
+            self._reset_pending = True
+
+    def _reset_locked(self):
+        self._seen_since = None
+        self._absent_since = None
         self._clicks = 0
         self._next_click_at = 0.0
+        self._epoch += 1
 
-    # ---------- 查询（便于界面/测试） ----------
+    # ---------- 查询（便于界面/测试；字段读取不加锁，Python 下原子） ----------
 
     @property
-    def settlement_active(self) -> bool:
-        return self._settlement_active
+    def button_visible(self) -> bool:
+        return self._seen_since is not None
 
     @property
     def clicks_in_settlement(self) -> int:
         return self._clicks
 
-    # ---------- 主循环（主线程定时调用） ----------
+    # ---------- 主循环（后台线程每 ~1 秒调用一次） ----------
 
     def tick(self) -> Optional[Tuple[int, int]]:
         """检查一次并（满足条件时）点击「再来一局」。返回点击的屏幕坐标或 None。"""
-        try:
-            enabled = bool(self._enabled_check())
-            active = bool(self._active_check())
-        except Exception:
-            enabled = active = False
-        if not enabled or not active:
-            if self._settlement_active:
-                self.reset()
-            return None
-        if not self._settlement_active:
-            return None
-        now = self._now()
-        if now < self._next_click_at:
-            return None
+        # 阶段 1：短锁检查状态
+        with self._lock:
+            if self._reset_pending:
+                self._reset_pending = False
+                self._reset_locked()
+                return None
+            try:
+                enabled = bool(self._enabled_check())
+                active = bool(self._active_check())
+            except Exception:
+                enabled = active = False
+            if not enabled or not active:
+                if self._seen_since is not None or self._clicks:
+                    self._reset_locked()
+                return None
+            epoch = self._epoch
 
+        # 阶段 2：I/O 不持锁（窗口查询/截图/模板匹配可能耗时数百毫秒）
         win = None
         try:
             win = self._window_provider()
@@ -218,21 +255,33 @@ class RematchController:
             logger.debug(f"自动续局: 获取游戏窗口异常: {e}")
         region = (win or {}).get("region") if isinstance(win, dict) else None
         if not region:
-            self._throttled_log("no_window", "自动续局: 未找到游戏窗口，稍后重试", "debug")
+            with self._lock:
+                if epoch != self._epoch or self._reset_pending:
+                    return None
+                self._mark_absent_locked(self._now())
+                self._throttled_log_locked("no_window", "自动续局: 未找到游戏窗口，稍后重试", "debug")
             return None
 
         template = self._get_template()
         if template is None:
-            self._throttled_log("no_template", "自动续局: 缺少「再来一局」按钮模板，无法自动续局", "warning")
+            with self._lock:
+                if epoch != self._epoch or self._reset_pending:
+                    return None
+                self._mark_absent_locked(self._now())
+                self._throttled_log_locked("no_template", "自动续局: 缺少「再来一局」按钮模板，无法自动续局", "warning")
             return None
 
+        shot = None
         try:
             shot = self._shot_fn(region)
         except Exception as e:
             logger.debug(f"自动续局: 截图异常: {e}")
-            shot = None
         if shot is None:
-            self._throttled_log("no_shot", "自动续局: 截图失败，稍后重试", "debug")
+            with self._lock:
+                if epoch != self._epoch or self._reset_pending:
+                    return None
+                self._mark_absent_locked(self._now())
+                self._throttled_log_locked("no_shot", "自动续局: 截图失败，稍后重试", "debug")
             return None
 
         try:
@@ -241,47 +290,74 @@ class RematchController:
             scale = 1.0
         if scale <= 0:
             scale = 1.0
-        scales = (scale * 0.95, scale, scale * 1.05)
+        scales = (scale,)
+        if abs(scale - 1.0) > 0.02:  # 窗口被缩放过才试邻近比例
+            scales = (scale, scale * 0.95, scale * 1.05)
         found = locate_rematch_button(shot, template, threshold=self.MATCH_THRESHOLD, scales=scales)
-        if not found:
-            self._throttled_log(
-                "not_found",
-                "自动续局: 结算画面中未找到「再来一局」按钮（等待画面变化）",
-                "debug",
-            )
-            return None
-        bx, by, score, _used_scale = found
-        px = int(round(float(region["left"]) + bx))
-        py = int(round(float(region["top"]) + by))
 
-        win_title = str((win or {}).get("title") or "")
-        if not self._ensure_point_visible(px, py, win_title):
-            self._throttled_log(
-                "blocked",
-                f"自动续局: 按钮位置({px},{py})被遮挡或游戏窗口无法置前，稍后重试",
-                "warning",
-            )
-            return None
+        # 阶段 3：短锁更新"看到/没看到按钮"的状态，判断是否进入点击阶段
+        with self._lock:
+            if self._reset_pending or epoch != self._epoch:
+                return None
+            now = self._now()
+            if not found:
+                self._mark_absent_locked(now)
+                self._throttled_log_locked(
+                    "not_found",
+                    "自动续局: 窗口内未发现「再来一局」按钮（对局中/匹配中/等待画面变化）",
+                    "debug",
+                )
+                return None
+            self._absent_since = None
+            if self._seen_since is None:
+                self._seen_since = now
+                logger.info("自动续局: 发现「再来一局」按钮，画面稳定后自动点击")
+            if (now - self._seen_since) < max(0.0, float(self.CONFIRM_SEC)):
+                return None
+            if now < self._next_click_at:
+                return None
+            bx, by, score, _used_scale = found
+            px = int(round(float(region["left"]) + bx))
+            py = int(round(float(region["top"]) + by))
+            win_title = str((win or {}).get("title") or "")
 
+        # 阶段 4：可见性校验 + 点击（不持锁）
+        if not self._ensure_point_visible(px, py, win_title, epoch):
+            with self._lock:
+                if epoch == self._epoch and not self._reset_pending:
+                    self._throttled_log_locked(
+                        "blocked",
+                        f"自动续局: 按钮位置({px},{py})被遮挡或游戏窗口无法置前，稍后重试",
+                        "warning",
+                    )
+            return None
+        with self._lock:
+            if self._reset_pending or epoch != self._epoch:
+                return None
         clicker = self._get_clicker()
         if clicker is None:
-            self._throttled_log("no_clicker", "自动续局: 无法创建鼠标控制器，跳过", "warning")
+            with self._lock:
+                self._throttled_log_locked("no_clicker", "自动续局: 无法创建鼠标控制器，跳过", "warning")
             return None
         try:
             self._click(clicker, px, py)
         except Exception as e:
             logger.warning(f"自动续局: 点击失败: {e}")
-            self._throttled_log("click_error", f"自动续局: 点击失败（{e}）", "warning")
+            with self._lock:
+                self._throttled_log_locked("click_error", f"自动续局: 点击失败（{e}）", "warning")
             return None
 
-        self._clicks += 1
-        if self._clicks < max(1, int(self.MAX_CLICKS_PER_SETTLEMENT)):
-            delay = max(0.0, float(self.CLICK_COOLDOWN_SEC))
-        else:
-            delay = max(0.0, float(self.SLOW_RETRY_SEC))
-        self._next_click_at = self._now() + delay
+        # 阶段 5：短锁记录点击
+        with self._lock:
+            self._clicks += 1
+            if self._clicks < max(1, int(self.MAX_CLICKS_PER_SETTLEMENT)):
+                delay = max(0.0, float(self.CLICK_COOLDOWN_SEC))
+            else:
+                delay = max(0.0, float(self.SLOW_RETRY_SEC))
+            self._next_click_at = self._now() + delay
+            clicks = self._clicks
         logger.info(
-            f"自动续局: 已点击「再来一局」 位置=({px},{py}) 匹配度={score:.2f} (第 {self._clicks} 次)"
+            f"自动续局: 已点击「再来一局」 位置=({px},{py}) 匹配度={score:.2f} (第 {clicks} 次)"
         )
         if self._notify:
             try:
@@ -291,6 +367,16 @@ class RematchController:
         return (px, py)
 
     # ---------- 内部 ----------
+
+    def _mark_absent_locked(self, now: float):
+        self._seen_since = None
+        if self._absent_since is None:
+            self._absent_since = now
+            return
+        if self._clicks and (now - self._absent_since) >= max(0.0, float(self.RESET_AFTER_ABSENT_SEC)):
+            logger.info(f"自动续局: 「再来一局」按钮已消失，重置续局尝试计数（此前 {self._clicks} 次）")
+            self._clicks = 0
+            self._absent_since = now
 
     def _get_template(self):
         if self._template is None:
@@ -349,7 +435,10 @@ class RematchController:
             return f"点位({int(x)},{int(y)})最上层窗口为 {under!r}"
         return None
 
-    def _ensure_point_visible(self, x: int, y: int, title: str = "") -> bool:
+    def _is_reset(self, epoch: int) -> bool:
+        return self._reset_pending or epoch != self._epoch
+
+    def _ensure_point_visible(self, x: int, y: int, title: str = "", epoch: Optional[int] = None) -> bool:
         api = self._api
         if api is None or not getattr(api, "available", False):
             return True
@@ -369,6 +458,8 @@ class RematchController:
                 if not self._enabled_check() or not self._active_check():
                     return False
             except Exception:
+                return False
+            if epoch is not None and self._is_reset(epoch):
                 return False
             try:
                 for hwnd in api.find_windows(titles):
@@ -425,7 +516,7 @@ class RematchController:
         if seconds and seconds > 0:
             time.sleep(seconds)
 
-    def _throttled_log(self, key: str, message: str, level: str = "info"):
+    def _throttled_log_locked(self, key: str, message: str, level: str = "info"):
         now = self._now()
         if key == self._last_log_key and (now - self._last_log_at) < self.LOG_THROTTLE_SEC:
             return
