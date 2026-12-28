@@ -532,6 +532,39 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **仍存局限**：① 外部弹窗（RustDesk 等）若持续遮挡超过 2.6 s，仍会放弃当前这一步（不会误点，但可能超时）；未改动/未关闭用户任何外部程序。② 非空结算屏在「尚未进入过结算锁存」时只表现为 `MARKER_MISSING` 丢帧循环（不刷屏、不崩，但 20 s 一次「空盘/结算」告警并后台尝试重定位——JJ 有锁存时直接跳过）；进入过结算锁存后能稳定保持。③ 每次新开局的首个过渡帧仍可能被强制同步成残缺 FEN → 引擎 `probe` 拒绝 1 次并重启（约 1–3 s，已记忆跳过，不再风暴）；若想让新局首步更干净，可考虑「`forced_sync` 下稳定闸门超时即放弃分析」而不是继续分析（当前设计是继续 + 自动走子复核）。④ 自动走子/游戏规则合规性仍由用户判断。
 
+### 6.10 2026-12-29 02:10–03:35：无人值守自动续局（点击「再来一局」）+ 跨线程死锁修复 + 兵卒位置校验 + 小程序渲染卡死排障（提交 `4e7cd4e`、`1c12476`、`7971909`）
+
+**需求**：用户要求「不需要你这样 AI 也能运转」——助手自动开局、走子、结算后自己点「再来一局」、长跑稳定。实现后连打多局无人值守。
+
+1. **自动续局 `app/chess/auto_rematch.py`**（`4e7cd4e`、`1c12476`）
+   - 触发不依赖处理器结算锁存（结算屏常只有 `MARKER_MISSING` 丢帧、未必有 `NON_GAME_SCREEN`）：后台线程每 1 s 截取游戏窗口内容，用模板 `app/images/rematch_button.png`（302×102，取自实局结算屏 `(226,1130)-(528,1232)`）做灰度 `cv2.matchTemplate(TM_CCOEFF_NORMED)`，阈值 `MATCH_THRESHOLD=0.80`，模板按「窗口宽/748」缩放；命中即认为「再来一局」可见。
+   - 判定与频率：按钮连续可见 `CONFIRM_SEC=2.0 s` 才点；`CLICK_COOLDOWN_SEC=10`，前 `MAX_CLICKS_PER_SETTLEMENT=4` 次快试，之后 `SLOW_RETRY_SEC=20 s` 一次；按钮消失 `RESET_AFTER_ABSENT_SEC=3 s` 后计数清零。点击复用 `WindowsInputAPI`：点击前校验点位最上层窗口属于游戏窗口（被遮挡则 `VISIBLE_RETRY_TIMEOUT_SEC=2.6 s` 内每 0.35 s 重试置前，仍失败不点击）。
+   - 接线（`app/ui/main_window.py`）：`self.rematch = RematchController(...)` + `_rematch_thread`（daemon）；`check_queue` 收到 `CHANGE`/`PIECES` 时调 `note_game_active()`；`on_stop` 调 `reset()`；`on_exit`/`closeEvent` 置停止事件。日志白名单加 `app.chess.auto_rematch`（`app/tools/log_config.py`）。
+   - 日志关键字：`自动续局: 发现「再来一局」按钮，画面稳定后自动点击`、`自动续局: 已点击「再来一局」 位置=(px,py) 匹配度=0.xx (第 N 次)`、`自动续局: 新对局已开始（此前共点击 N 次）`、`自动续局: 「再来一局」按钮已消失，重置续局尝试计数（此前 N 次）`、`自动续局: 窗口内未发现「再来一局」按钮（对局中/匹配中/等待画面变化）`（debug 节流）、`自动续局: 未找到游戏窗口，稍后重试`（debug 节流）。
+   - 测试 `tests/test_auto_rematch.py` 17 项（模板定位 4、控制器行为 12、并发回归 1）。
+2. **跨线程死锁修复**（`1c12476`）
+   - 现象（run9 02:26）：进程冻结、日志停在 `Engine Analysis Done`、CPU 不涨；`py-spy dump` 显示主线程卡在 `note_game_active` 等锁，`auto-rematch` 线程持锁调 `win32gui.EnumWindows/GetWindowText`（跨线程向本进程 Qt 窗口发 `WM_GETTEXT`）→ 全进程静止。
+   - 修复：`RematchController.tick` 只在极短内存临界区内改状态，所有 Windows I/O/截图/匹配/点击都在锁外；用 `_epoch` 标记 I/O 期间是否被 `note_game_active()/reset()`，过期则放弃本次点击；`note_game_active` 用 `acquire(blocking=False)`，拿不到锁就置 `_reset_pending` 由 tick 自处理。
+3. **兵卒位置校验**（`7971909`，`app/chess/processor.py`）
+   - run10 新开局过渡帧出现黑卒在奇数列（`p1pp2p1p`、`P1P2PP1P`、`p1pp4p`）→ Pikafish 打印 `CRITICAL ERROR: Command position fen ... failed. Reason: Unsupported position . BLACK pawn(s) on invalid positions.` 后退出。
+   - 新增 `pawn_positions_valid(board)`：黑卒 `i<3` 或 `(i<=4 and j%2==1)` 不合法；红兵 `i>6` 或 `(i>=5 and j%2==1)` 不合法；`_fen_plausible` 在解析 board 后调用。`tests/test_position_safety.py` 新增 `TestPawnPositions` 2 项。run11 修复后 0 次引擎拒绝退出。
+4. **无人值守实局验证（run10 02:26–02:59，`_live4/help_run10.log`）**
+   - 02:29:11 启动后自动在结算屏点「再来一局」→ 新局自动开始 → 走子 → 结算 … 共 8 次结算自动点击（02:32:41、02:36:04、02:42:05、02:45:31、02:49:57、02:53:34、02:58:22 等，匹配度 0.95–0.99），每次点后 2–5 s 内 `新对局已开始（此前共点击 N 次）`；期间自动走子点击 112+ 次，0 次「仍无法置前」/放弃点击；02:59:09 触发 30 分钟定时重启（见第 5 条）中断。
+5. **30 分钟定时重启在工具启动的实例上会「杀进程但拉不起来」**
+   - 02:59:09 run10 日志 `自动重启(定时清理)：已通知看门狗拉起新进程，旧进程退出` → `%APPDATA%\ChessHelper\logs\watchdog.log` 记录 4 次 `spawned app exited early ... exit=5`（工具沙盒假象，§6.3.2）。结果：助手进程消失、JJ 停在桌面（对方超时判负结算屏，金币 12000）。
+   - 处理：运行时 `game_config.json` 临时把 `auto_restart_minutes` 由 30.0 改为 0（原文件备份 `_live4/config_backup_0259.json`）；**收尾需还原为 30**。用户自己双击桌面「象棋助手」启动的实例不受此限。
+6. **小程序渲染卡死事件与恢复**（03:01–03:17，run11）
+   - 现象：run11（03:01:35 启动）停在超时判负结算屏，03:01:37–03:10:12 自动续局点击「再来一局」21 次（匹配度 0.95–1.00、坐标 (2072,1266) 在按钮正中）画面无任何变化；之后自动续局每 20 s 慢速重试（第 6–21 次）依旧无效，`checker` 一直「保持结算画面状态」。
+   - 排查结论：窗口 hwnd 存在、点位最上层确是 JJ 窗口、DPI 感知点击/慢速 `mouse_event` 均试过；点标题栏「最小化」有效（原生非客户区正常）；全屏无遮挡弹窗；`WeChatAppEx` 进程 2876/3824 CPU 持续 ~65% 单核 → **小程序渲染进程主线程卡死**（页面、分享/胶囊按钮全部不响应）。属游戏/微信侧状态（疑似超时判负后点击「再来一局」触发），与助手无关，但助手没有自愈手段，只能重开小程序。
+   - 恢复步骤（自动化已验证，用 `_live4/tap.py`/`dpi_click` 的 DPI 感知点击 + `SetWindowPos`）：
+     1) `PostMessage(hwnd, WM_CLOSE)` 关闭卡死的小程序窗口（不能杀微信进程）；
+     2) 恢复微信主窗（`ShowWindow(SW_RESTORE)`）→ 若主窗不可见用桌面微信图标打开 → 左侧 发现（指南针图标）→ 小程序 → 点「JJ象棋」；
+     3) **新开的窗口默认带左侧「微信游戏侧栏」（福利/朋友/广告），窗口宽 1479 物理像素**；助手连续区域会按整窗宽算成 `left=1002,width=1398` → 全空识别。点侧栏左上「→|」折叠侧栏（窗口变 757 宽），再 `SetWindowPos(hwnd, 0, 1695, 85, 748, 1362, SWP_NOZORDER|SWP_NOACTIVATE)` 对齐原几何。
+     4) 若重开停在牌桌（「再来一局 20金币」或不带价格的「再来一局」），点左下「↩」回大厅：象棋 → 自由桌 → 免费场；匹配成功即开局（其间若超时会自动判负扣 1000 金币）。run11 在窗口对齐后 `棋盘定位成功(自动)`、连续区域回到 `1715,406,708,765`，自动恢复走子，无需重启助手。
+   - 之后 run11 连打三局：第 1 局 03:17:32 点「再来一局」开局（红，03:23:35 结算，本局结果未记录）；第 2 局 03:23:37 点（匹配度 0.94）→ 黑方 → 03:33:46 结算点（0.97）→ 第 3 局 03:33:48 开局（红，`新对局已开始（此前共点击 1 次）`）。三局间自动续局全部一次成功、无卡死、0 次引擎拒绝。
+7. **测试**：`unittest` **174 项 OK**（155 → +17 auto_rematch → +2 pawn）。
+8. **另记**：工具启动的 Qt 进程日志出现 `Screen size: 1440x960` / `Window size: 408x646`（逻辑像素），助手窗口变小但点击链路正常（`main.py` 已 DPI 感知）；用 pynput 写临时脚本点击物理坐标前必须 `ctypes.windll.shcore.SetProcessDpiAwareness(2)`，否则鼠标跑到 0.5714 倍坐标（`_live4/click.py` 曾踩坑）。
+
 ---
 
 ## 7. 已知问题、限制与坑（按优先级）
@@ -607,6 +640,14 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 日志：文件日志在定位/引擎事件时更新（INFO）；stdout 重定向日志有 `[continuous] region=...` 周期性输出（每 30 帧打印一次）；
 - 屏幕：助手窗口棋盘与 JJ 一致、顶部有推荐文字；`screen_dpi.py` 截图可留证。
 
+### 9.7 JJ 小程序卡死 / 结算屏点「再来一局」无反应（2026-12-29 实操）
+
+1. 先看 `自动续局: 已点击「再来一局」` 多次且画面不动、`WeChatAppEx` 渲染进程持续占单核 → 小程序渲染卡死（原生标题栏仍能最小化/关闭）。**不要杀微信进程**。
+2. `PostMessage(JJ hwnd, WM_CLOSE)` 关掉卡死窗口；恢复微信主窗（`ShowWindow(SW_RESTORE)`，或双击桌面微信图标）→ 左侧「发现」→「小程序」→ 点「JJ象棋」。
+3. 新窗口默认带左侧游戏侧栏（整窗 1479×1367 物理像素）：点侧栏左上「→|」折叠，再 `SetWindowPos(hwnd, 0, 1695, 85, 748, 1362, 4|16)`（DPI 感知进程下为物理像素；非 DPI 感知进程坐标会 ×1.75）。
+4. 若停在牌桌：点左下「↩」回大厅 → 象棋 → 自由桌 → 免费场 → 匹配成功；助手会自动重新定位棋盘并继续。
+5. 临时点击脚本要点：`ctypes.windll.shcore.SetProcessDpiAwareness(2)` 后再 `SetCursorPos/mouse_event`（pynput 不设会点到 0.5714 倍坐标）；全屏截图用 `mss`（自带 DPI 感知）或 PIL 截物理屏。
+
 ---
 
 ## 10. 后续待办 / 建议路线图（供下一个 AI 与用户确认）
@@ -620,7 +661,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **155 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **174 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 17 项、兵卒位置校验 2 项）；FEN 校验、配置合并等也覆盖。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -636,7 +677,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [x] **残局识别抖动误判防护（第一版，§6.7）**：投票 3 帧、引擎分析前稳定闸门（普通 3 帧/0.42 s，强制同步 5 帧/1.0 s）、强制同步稳定门槛 1.0 s（并修复跨帧状态失效）、自动走子等待期间持续复核原始识别画面 + `confirm_sec`。
 - [x] **实局复测与生命周期修复（§6.8，`fdf2670`、`388f774`）**：窗口置前三级兜底 + `_block_reason` 日志；重试截图/非法日志节流；纳秒时间戳归一化（稳定闸门不再永远超时、过期帧过滤生效）；结算锁存退出要求将帅齐全；非法局面持续 >3 s 转结算锁存。免费场实测一胜。
 - [x] **非法盘面拦截与实局稳定性修复（§6.9，`58f0810`、`6b70aa2`）**：JJ 标定锁存（二次确认+几何合理性+偏差拒绝，根治残局漂移）；`opponent_king_attacked`/`_fen_plausible(side_red)`/`_board_plausible_for_side` 禁止把「行棋方可直接吃将」的残缺盘面强制同步/送引擎；引擎识别 `CRITICAL ERROR / Unsupported position` 并记忆被拒 FEN（`_rejected_fens`），不再重启风暴；结算退出/空盘 20 s 改后台重定位（解除 23 s 冻结）；自动走子被抢焦点时 2.6 s 内重试置前（绝不向遮挡处点击）；旧风暴时间戳跨长丢帧间隔作废。
-- [ ] **继续实局验证（用户要求「测试顺了换成 5000 场」）**：`help_run6` 已确认新版开局/中局连续 12 步自动走子正常；尚需多打几局观察：① 结束画面（胜负结算屏）能否稳定进入结算锁存、下一局点「再来一局」后能否自动开局；② 引擎 `exit code=1` 是否彻底消失（新版至今 0 次）；③ 中后盘历史不一致帧占比；④ 长跑稳定性（30 min 自动重启、内存、日志量）；⑤ 若 RustDesk 等弹窗持续 >2.6 s 仍会跳过该步（不会误点）。
+- [x] **无人值守自动续局 + 死锁修复 + 兵卒校验（§6.10，`4e7cd4e`、`1c12476`、`7971909`）**：`auto_rematch.py` 模板匹配「再来一局」自动点击（先校验窗口置前，冷却/重置/慢速重试）；锁外 I/O + `_epoch` 修复死锁；`pawn_positions_valid` 拦截奇数列兵卒 FEN。run10 连续 8 次自动续局 + 112+ 次自动走子；run11 重开小程序并复位窗口后连打 3 局自动续局、0 次引擎拒绝。
+- [ ] **继续实局验证（用户要求「测试顺了换成 5000 场」）**：自动续局已能无人值守连打（run10 8 次续局、run11 3 次续局），尚需观察：① 长跑数小时（内存、日志量、是否出现小程序渲染卡死，自愈方案见 §6.10-6/§9.7）；② 只有用户桌面启动的实例才支持 30 min 自动重启（工具启动的会 exit=5）；③ 结算屏偶发 `自动走子放弃`/`点击后未变化` 属过渡帧，安全；④ 若 RustDesk 等弹窗持续 >2.6 s 仍会跳过该步（不会误点）。
 - [ ] （可选）`_detect_jj_grid` 在结算/非对局画面不应改写 `regions.board`（目前靠退出结算后才 re-locate 兜底，结算屏期间若误标定一次，下一局可能用错区域直到再次重定位）。
 - [ ] **实局验证新节奏与防护**（需用户授权/自行启动）：在免费场观察思考时间（简单/困难）、落子等待与间隔是否符合预期、开局步时是否够用；若某格被缓存锁成错误棋子持续数秒导致误判，补「识别层二次全量复核」或 FEN 合理性复核。
 
@@ -693,6 +735,17 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - `73426e2` fix(engine): feed current-position FEN instead of anchor+moves; enable auto_player logs; real-game verification（§6.5）
   - `0f126b5` feat: auto-play mouse mode, slim UI, prune unused code and assets（§6.4）
 - 验证：`unittest` **114 项 OK**；`py_compile` 通过；真实 JJ 免费场实局验证（见 §6.7、§6.8）。
+- 要推时按 12-26 记录的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
+
+### 2026-12-29 凌晨 02:10–03:40：无人值守自动续局 + 死锁修复 + 兵卒位置校验（本地提交，**未推送**）
+
+- 本地 `main` 领先 `origin/main` 23 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
+  - `docs: record unattended auto-rematch, deadlock fix, pawn validation and mini-program hang recovery`（§6.10、§9.7、§10、§11）
+  - `7971909` fix(processor): reject FENs with pawns on invalid squares before engine call（§6.10-3）
+  - `1c12476` fix(auto_rematch): avoid cross-thread deadlock, trigger on button visibility, log module（§6.10-1/2）
+  - `4e7cd4e` feat(auto_rematch): click 'rematch' on settlement screen for unattended play（§6.10-1）
+- 新增/修改：`app/chess/auto_rematch.py`（新）、`app/images/rematch_button.png`（新）、`app/ui/main_window.py`、`app/tools/log_config.py`、`app/chess/processor.py`、`tests/test_auto_rematch.py`（新，17 项）、`tests/test_position_safety.py`（+2）、`docs/AI_HANDOFF.md`。
+- 验证：`unittest` **174 项 OK**；`py_compile` 通过；run10/run11 真实 JJ 免费场无人值守连打验证（§6.10-4/6）。
 - 要推时按 12-26 记录的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
 
 ---
