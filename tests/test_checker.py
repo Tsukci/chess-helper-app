@@ -50,5 +50,37 @@ class TestChecker(unittest.TestCase):
         self.assertEqual(counts.get('p'), 5)
 
 
+class TestSettlementExit(unittest.TestCase):
+    """结算锁存退出条件：必须将帅齐全，避免胜利结算屏终局棋盘（漏读将帅）掉回非法风暴。"""
+
+    def setUp(self):
+        self.checker = PositionChecker()
+
+    def _win_screen_board(self):
+        # 模拟胜利结算屏：盘面还有不少棋子（>6），但黑将漏读成 '-'
+        rows = [".........", "...AKAB..", "..c.B...N", "P.....P.P", ".........",
+                "pC..n....", "....c....", "....a....", ".........", "........."]
+        return [list(r) for r in rows]
+
+    def test_empty_board_enters_settlement(self):
+        empty = [list("---------") for _ in range(10)]
+        self.assertTrue(self.checker.check_settlement(empty, False))
+        self.assertTrue(self.checker.in_settlement_screen)
+
+    def test_win_screen_with_missing_king_stays_settlement(self):
+        empty = [list("---------") for _ in range(10)]
+        self.assertTrue(self.checker.check_settlement(empty, False))
+        # 空盘后出现终局画面（但缺黑将）→ 不能当成活局恢复
+        self.assertTrue(self.checker.check_settlement(self._win_screen_board(), True))
+        self.assertTrue(self.checker.in_settlement_screen)
+        self.assertEqual(self.checker.consecutive_drops, 0)
+
+    def test_valid_board_with_both_kings_exits_settlement(self):
+        empty = [list("---------") for _ in range(10)]
+        self.assertTrue(self.checker.check_settlement(empty, False))
+        self.assertFalse(self.checker.check_settlement(PositionChecker.START_RED, True))
+        self.assertFalse(self.checker.in_settlement_screen)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -72,6 +72,9 @@ FORCE_SYNC_STABLE_SEC = 1.0      # 强制同步前 / 强制同步后分析前：
 FORCE_SYNC_MIN_FRAMES = 5
 STABILITY_FRESH_SEC = 1.5        # 超过这么久没有新帧就认为跟踪数据过期
 STABILITY_WAIT_TIMEOUT = 2.5     # 等局面稳定的最长时间
+# 非法局面（将帅缺失/数量非法等）连续持续这么久 → 判定为结算/非对局画面（如胜利画面
+# 仍显示终局棋盘但棋盘被重绘导致将帅漏读），进入结算锁存、停止分析，等待合法棋局恢复。
+ILLEGAL_BOARD_SETTLEMENT_SEC = 3.0
 
 
 def reset_stability():
@@ -85,6 +88,10 @@ def update_stability(board, ts=None):
     if board is None:
         return
     now = time.time() if ts is None else float(ts)
+    # 截图时间戳来自 time.time_ns()（纳秒）；统一换算成秒，否则 since/updated 与
+    # time.time() 比较时 seconds 为巨大负数，稳定闸门永远超时。
+    if now > 1e12:
+        now /= 1e9
     with _STABILITY_LOCK:
         prev = _STABILITY["board"]
         if prev is not None and board == prev:
@@ -330,7 +337,8 @@ class ChessProcess:
                  self.recognizer.last_board_array = None
                  self.recognizer.last_marker_coords = []
                  # 只要有任何不可忽略的错误，就丢弃帧
-                 self.context.discard_before_timestamp = time.time()  # 过滤旧帧
+                 # 截图时间戳是 time.time_ns()，必须用同一单位（纳秒）设置过滤阈值
+                 self.context.discard_before_timestamp = time.time_ns()  # 过滤旧帧
                  request_retry_capture(f"画面异常: {len(fatal_errors)}处错误")
                  return None, [], None, False
 
@@ -483,18 +491,25 @@ class ChessProcess:
                         if not start:
                             _ILLEGAL_STATE["storm_start"] = now
                             start = now
-                    if now - start > 6.0:
-                        # 增量缓存/锁存可能把一次误判锁死；超时后全量重识别自救
-                        logger.warning("非法局面持续超过6秒，清空识别缓存与锁存重新识别")
-                        try:
-                            self.recognizer.reset_cache()
-                        except Exception as e:
-                            logger.debug(f"reset cache failed: {e}")
-                        _temporal_vote(None, True)
-                        with _ILLEGAL_LOCK:
-                            _ILLEGAL_STATE["storm_start"] = now
+                    if now - start > ILLEGAL_BOARD_SETTLEMENT_SEC:
+                        # 实局教训（2026-12-29）：JJ 胜利结算屏的终局棋盘会被重绘（缩放/高亮），
+                        # 识别出缺将/移位数组且永远不合法；此前只能等空盘帧或无限风暴。
+                        # 连续非法这么久几乎不可能是活局 → 按结算画面锁存，停止分析/重试。
+                        logger.warning(
+                            f"非法局面持续超过{ILLEGAL_BOARD_SETTLEMENT_SEC:.0f}秒（{message}），"
+                            "判定为结算/非对局画面，暂停识别直到出现合法棋局"
+                        )
+                        self.checker.in_settlement_screen = True
+                        self.checker.consecutive_drops = 0
+                        reset_illegal_storm()
+                        reset_stability()
+                        message_bus.publish(Message(MessageType.MOVE_TEXT, ""))
+                        message_bus.publish(
+                            Message(MessageType.NON_GAME_SCREEN, MessageContent.NON_GAME_SCREEN)
+                        )
+                        return BoardAnalysisState()
                     logger.debug(f"拒绝强制同步(非法局面)，继续重试。: {message}")
-                    self.context.discard_before_timestamp = time.time()
+                    self.context.discard_before_timestamp = time.time_ns()
                     request_retry_capture(message)
                     return BoardAnalysisState()
                 
@@ -549,7 +564,7 @@ class ChessProcess:
                 )
             
             # --- 非强制同步的非法局面处理 ---
-            self.context.discard_before_timestamp = time.time()  # 过滤旧帧
+            self.context.discard_before_timestamp = time.time_ns()  # 过滤旧帧（纳秒）
             request_retry_capture(message)
             return BoardAnalysisState()
 

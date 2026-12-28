@@ -137,9 +137,11 @@ class PositionChecker:
         # 结算状态只由"空盘"进入（上面的空棋盘分支）。将帅丢失属于局部识别误判，
         # 不能据此再锁结算：否则一旦漏读将帅，活局会被永久当成结算画面卡死。
         if self.in_settlement_screen:
-            # 活局恢复：盘上出现足够多棋子即退出结算，不要求将帅都被正确读出。
-            if piece_count >= 6:
-                logger.debug("棋子恢复，退出结算状态")
+            # 活局恢复：必须读到将帅各 1 且盘上棋子足够多才退出结算。
+            # 实局教训（2026-12-29）：JJ 胜利结算屏仍会显示终局棋盘（棋子数 >6，但棋盘被
+            # 重绘导致黑将漏读），只按 piece_count>=6 退出会立刻掉回非法识别风暴。
+            if piece_count >= 6 and king_count == 1 and general_count == 1:
+                logger.debug("棋子恢复且将帅齐全，退出结算状态")
                 self.in_settlement_screen = False
                 return False
             logger.debug("保持结算画面状态")

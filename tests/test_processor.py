@@ -158,6 +158,21 @@ class TestStabilityGate(unittest.TestCase):
         self.assertEqual(st["frames"], 1)
         self.assertEqual(st["board"], other)
 
+    def test_nanosecond_capture_timestamps_are_normalized(self):
+        # 截图时间戳是 time.time_ns()（纳秒）；若直接与 time.time() 相减，
+        # seconds 会是巨大负数，稳定闸门每次都会超时（实局复测发现）。
+        board = _start_rows()
+        t0_ns = time.time_ns() - int(0.5 * 1e9)
+        processor_mod.update_stability(board, t0_ns)
+        processor_mod.update_stability(board, t0_ns + int(0.1 * 1e9))
+        processor_mod.update_stability(board, t0_ns + int(0.2 * 1e9))
+        st = processor_mod.get_stable_board_state()
+        self.assertEqual(st["frames"], 3)
+        self.assertGreater(st["seconds"], 0.4)
+        self.assertLess(st["seconds"], 2.0)
+        self.assertTrue(st["fresh"])
+        self.assertTrue(processor_mod.wait_for_board_stable(board, min_frames=3, min_sec=0.42, timeout=0.1))
+
 
 class TestRetryThrottle(unittest.TestCase):
     """非法帧风暴时 RETRY_CAPTURE 必须节流，否则重试线程积压会形成死循环。"""
@@ -315,6 +330,55 @@ class TestAdaptiveThinkingInProcessor(unittest.TestCase):
         # 探测异常不致命：仍按默认难度（0.5 × 开局系数 0.35）给出思考时间
         ms = engine.calls[0]["movetime_ms"]
         self.assertTrue(1200 <= ms <= 3500, ms)
+
+
+class TestIllegalStormBecomesSettlement(unittest.TestCase):
+    """结算屏仍在显示终局棋盘（将帅漏读）时，持久非法局面应转为结算锁存而不是无限风暴。"""
+
+    def setUp(self):
+        processor_mod.reset_illegal_storm()
+        processor_mod.reset_stability()
+        self.addCleanup(processor_mod.reset_illegal_storm)
+        self.addCleanup(processor_mod.reset_stability)
+        self.published = []
+        orig = message_bus.publish
+        message_bus.publish = lambda msg: self.published.append(msg)
+        self.addCleanup(setattr, message_bus, "publish", orig)
+
+    def test_persistent_illegal_board_enters_settlement(self):
+        board = [list(r) for r in [".........", "...AKAB..", "..c.B...N", "P.....P.P",
+                                   ".........", "pC..n....", "....c....", "....a....",
+                                   ".........", "........."]]
+        checker = _FakeChecker()
+        checker.consecutive_drops = 0
+        checker.in_settlement_screen = False
+        checker.is_red = False
+        proc = ChessProcess.__new__(ChessProcess)
+        proc.checker = checker
+        proc.recognizer = None
+        proc.history = SimpleNamespace(clear=lambda: None, get_moves_str=lambda: "")
+        proc.context = SimpleNamespace(base_fen=None, discard_before_timestamp=0.0)
+        status = SimpleNamespace(
+            message="非法将帅数量: 检测到0个将,1个帅",
+            is_illegal_board=True, is_illegal_change=False,
+            is_history_mismatch=False, is_multi_step=False, step_info={},
+        )
+        state = SimpleNamespace(board_array=board, board_status=status)
+
+        # 模拟该非法候选已稳定 5 秒、风暴已持续远超阈值
+        now = time.time()
+        with processor_mod._ILLEGAL_LOCK:
+            processor_mod._ILLEGAL_STATE["prev"] = [r[:] for r in board]
+            processor_mod._ILLEGAL_STATE["same_since"] = now - 5.0
+            processor_mod._ILLEGAL_STATE["storm_start"] = now - 10.0
+        for _ in range(3):
+            proc._handle_illegal_board(state)
+
+        self.assertTrue(checker.in_settlement_screen)
+        self.assertEqual(checker.consecutive_drops, 0)
+        types = [m.type for m in self.published]
+        self.assertIn(MessageType.NON_GAME_SCREEN, types)
+        self.assertIn(MessageType.MOVE_TEXT, types)
 
 
 if __name__ == "__main__":
