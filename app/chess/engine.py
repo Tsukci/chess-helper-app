@@ -7,6 +7,14 @@ import threading
 from typing import Optional, Tuple, List, Callable
 from app.chess.message import Message, MessageType, MessageContent
 from app.chess.context import context
+from app.chess.pace import (
+    THINK_EASY_FACTOR,
+    THINK_HARD_FACTOR,
+    THINK_MAX_MS,
+    THINK_MIN_MS,
+    PROBE_MS,
+    PROBE_MULTIPV,
+)
 from app.tools.utils import resource_path
 from app.tools.log_config import get_logger
 
@@ -58,18 +66,79 @@ def resolve_go_command(engine_params=None) -> Tuple[str, str]:
     return 'movetime', str(ms)
 
 
-def describe_engine_budget(engine_params=None) -> str:
-    """给界面用的可读说明，例如 ``depth 20 → 实际计时 3.0 秒（2–8 秒）``。"""
-    params = engine_params or {}
-    param, value = resolve_go_command(params)
+def think_range_ms(engine_params=None) -> Tuple[int, int]:
+    """按当前 depth/movetime 设置算出的「简单 / 困难」思考时间上下限（毫秒）。"""
+    _param, value = resolve_go_command(engine_params)
     try:
-        seconds = int(value) / 1000.0
+        base = int(value)
     except (TypeError, ValueError):
-        seconds = 0.0
+        base = DEFAULT_MOVETIME_MS
+
+    def _clamp(ms: float) -> int:
+        return int(max(THINK_MIN_MS, min(THINK_MAX_MS, round(ms))))
+
+    return _clamp(base * THINK_EASY_FACTOR), _clamp(base * THINK_HARD_FACTOR)
+
+
+def describe_engine_budget(engine_params=None) -> str:
+    """给界面用的可读说明，例如 ``depth 20 → 思考 1.6–5.2 秒（简单快、困难慢）``。"""
+    params = engine_params or {}
+    easy, hard = think_range_ms(params)
     raw_go = params.get('goParam') or 'depth'
     if raw_go == 'depth':
-        return f"depth {params.get('depth', '20')} → 实际计时 {seconds:.1f} 秒（2–8 秒）"
-    return f"实际计时 {seconds:.1f} 秒"
+        return (
+            f"depth {params.get('depth', '20')} → 思考 {easy / 1000:.1f}–{hard / 1000:.1f} 秒"
+            "（简单快、困难慢）"
+        )
+    return f"思考 {easy / 1000:.1f}–{hard / 1000:.1f} 秒（简单快、困难慢）"
+
+
+def _score_from_info_line(line: str):
+    """从一行引擎 info 解析 ``(multipv, score)``；score 为行棋方视角的厘兵值，
+    将杀换算成大分（正=行棋方胜，负=行棋方负）。无法解析返回 None。"""
+    if not isinstance(line, str) or not line.startswith("info ") or line.startswith("info string"):
+        return None
+    if " multipv " not in line or " score " not in line:
+        return None
+    parts = line.split()
+    try:
+        mpv = int(parts[parts.index("multipv") + 1])
+        idx = parts.index("score")
+        kind = parts[idx + 1]
+        raw = parts[idx + 2]
+    except (ValueError, IndexError):
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if kind == "cp":
+        score = val
+    elif kind == "mate":
+        if val == 0:
+            score = -20000
+        else:
+            score = (20000 - abs(val) * 10) * (1 if val > 0 else -1)
+    else:
+        return None
+    return mpv, score
+
+
+def parse_multipv_scores(lines, multipv: int = PROBE_MULTIPV) -> dict:
+    """解析探测输出里的各候选评分：返回 ``{'lines': 候选数, 'scores': [...], 'gap': 分差}``。"""
+    scores = {}
+    for line in lines or []:
+        parsed = _score_from_info_line(line)
+        if not parsed:
+            continue
+        mpv, score = parsed
+        if 1 <= mpv <= max(1, int(multipv)):
+            scores[mpv] = score
+    ordered = [scores[k] for k in sorted(scores)]
+    gap = None
+    if len(ordered) >= 2:
+        gap = abs(ordered[0] - ordered[1])
+    return {"lines": len(ordered), "scores": ordered, "gap": gap}
 
 
 class ChessEngine:
@@ -465,11 +534,12 @@ class ChessEngine:
         self._send_command(f"go {param} {value}")
         return self._read_output_with_timeout(35)
 
-    def get_bestmove(self, fen: str, side: bool, display_callback: Optional[Callable] = None, *, use_startpos: bool = True, is_newgame: bool = False, moves: Optional[str] = None, multipv: int = 1, abort_check: Optional[Callable[[], bool]] = None) -> Tuple[str, str, List[str]]:
+    def get_bestmove(self, fen: str, side: bool, display_callback: Optional[Callable] = None, *, use_startpos: bool = True, is_newgame: bool = False, moves: Optional[str] = None, multipv: int = 1, abort_check: Optional[Callable[[], bool]] = None, movetime_ms: Optional[int] = None) -> Tuple[str, str, List[str]]:
         """获取最佳走法
         Args:
             abort_check: 可选回调；拿到分析锁后发现本次分析已过期（有更新的局面请求）时返回 True，
                          直接放弃本轮，避免排队堆积的旧请求逐个再耗一次思考时间。
+            movetime_ms: 可选的本轮显式思考时间（毫秒，按难度换算好的值）；不传则按配置换算。
         Returns:
             (best_move, fen_string, pvs_list)
         """
@@ -502,8 +572,16 @@ class ChessEngine:
             fen_string = ''
             if fen:
                 fen_string = fen + ' ' + ('w' if side else 'b')
-            engine_params = context.get_engine_params()
-            param, value = resolve_go_command(engine_params)
+            if movetime_ms is not None:
+                try:
+                    ms = int(movetime_ms)
+                except (TypeError, ValueError):
+                    ms = DEFAULT_MOVETIME_MS
+                ms = max(MOVETIME_MIN_MS, min(MOVETIME_MAX_MS, ms))
+                param, value = 'movetime', str(ms)
+            else:
+                engine_params = context.get_engine_params()
+                param, value = resolve_go_command(engine_params)
 
             if display_callback:
                 display_callback(Message(MessageType.STATUS, MessageContent.ENGINE_THINKING))
@@ -562,7 +640,46 @@ class ChessEngine:
         finally:
             # 确保释放锁
             self.analysis_lock.release()
-    
+
+    def probe_position(self, fen: str, side: bool, *, use_startpos: bool = True,
+                       probe_ms: int = PROBE_MS, multipv: int = PROBE_MULTIPV,
+                       abort_check: Optional[Callable[[], bool]] = None) -> dict:
+        """快速 MultiPV 探测：用很短的思考时间取前几名候选着法的评分，供难度估计。
+
+        返回 ``{'lines': 候选数, 'scores': [...], 'gap': 最佳与次佳分差(厘兵)}``；
+        无输出/异常返回 ``{}``（调用方按默认难度处理）。任何情况下都不抛异常。
+        """
+        if not self.analysis_lock.acquire(blocking=False):
+            self._send_command('stop')
+            self.analysis_lock.acquire()
+        try:
+            if abort_check is not None and abort_check():
+                return {}
+            if not self._ensure_alive():
+                return {}
+            fen_string = ''
+            if fen:
+                fen_string = fen + ' ' + ('w' if side else 'b')
+            self._send_command('stop')
+            try:
+                self._send_command(f'setoption name MultiPV value {max(2, int(multipv))}')
+                self._position(fen_string, use_startpos=use_startpos, moves=None)
+                self._drain_line_queue()
+                self._send_command(f'go movetime {max(150, int(probe_ms))}')
+                lines, _best, _pvs = self._read_output_with_timeout(
+                    max(6.0, probe_ms / 1000.0 + 5.0)
+                )
+                if not lines:
+                    return {}
+                return parse_multipv_scores(lines, multipv)
+            finally:
+                # 探测用 MultiPV，用完立刻恢复，免得影响正式分析
+                self._send_command('setoption name MultiPV value 1')
+        except Exception as e:
+            logger.debug(f"引擎难度探测失败: {e}")
+            return {}
+        finally:
+            self.analysis_lock.release()
 
 
     def _read_output_with_timeout(self, timeout: float = 1.0) -> Tuple[List[str], str, List[dict]]:

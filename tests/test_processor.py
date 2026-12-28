@@ -1,11 +1,15 @@
 import os
 import sys
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.chess import processor as processor_mod
+from app.chess.message import MessageType
+from app.chess.message_bus import message_bus
 from app.chess.processor import ChessProcess
 from app.tools import utils
 
@@ -102,6 +106,183 @@ class TestEnginePositionInput(unittest.TestCase):
         call = self._run(None, "", None, base_fen=None)
         self.assertFalse(call["use_startpos"])
         self.assertEqual(call["fen"], utils.convert_array_to_fen(_FakeChecker.START_RED, True)[0])
+
+
+class TestStabilityGate(unittest.TestCase):
+    """引擎分析前的局面稳定闸门（原始识别帧跟踪）。"""
+
+    def setUp(self):
+        processor_mod.reset_stability()
+        self.addCleanup(processor_mod.reset_stability)
+
+    def test_no_frames_passes_immediately(self):
+        # 跟踪器没有任何帧（未运行识别/离线测试）→ 直接放行，不阻塞分析
+        started = time.monotonic()
+        self.assertTrue(processor_mod.wait_for_board_stable(_start_rows(), timeout=1.0))
+        self.assertLess(time.monotonic() - started, 0.2)
+
+    def test_requires_consecutive_frames_and_duration(self):
+        board = _start_rows()
+        t0 = time.time() - 0.8
+        processor_mod.update_stability(board, t0)
+        # 只有 1 帧：等一小段时间也确认不了
+        self.assertFalse(processor_mod.wait_for_board_stable(board, min_frames=3, min_sec=0.42, timeout=0.08))
+        # 补足连续 3 帧（时间跨度已 >0.42s）→ 立即确认
+        processor_mod.update_stability(board, t0 + 0.1)
+        processor_mod.update_stability(board, t0 + 0.2)
+        self.assertTrue(processor_mod.wait_for_board_stable(board, min_frames=3, min_sec=0.42, timeout=0.1))
+        st = processor_mod.get_stable_board_state()
+        self.assertEqual(st["frames"], 3)
+        self.assertEqual(st["board"], board)
+        self.assertTrue(st["fresh"])
+
+    def test_other_board_does_not_confirm_snapshot(self):
+        board = _start_rows()
+        other = [row[:] for row in board]
+        other[0][0] = "-"
+        t0 = time.time() - 1.0
+        for i in range(5):
+            processor_mod.update_stability(other, t0 + i * 0.1)
+        self.assertFalse(processor_mod.wait_for_board_stable(board, min_frames=3, min_sec=0.3, timeout=0.12))
+        self.assertTrue(processor_mod.wait_for_board_stable(other, min_frames=3, min_sec=0.3, timeout=0.1))
+
+    def test_changing_board_resets_frames(self):
+        board = _start_rows()
+        other = [row[:] for row in board]
+        other[0][0] = "-"
+        t0 = time.time() - 1.0
+        processor_mod.update_stability(board, t0)
+        processor_mod.update_stability(board, t0 + 0.05)
+        processor_mod.update_stability(other, t0 + 0.1)  # 画面变了 → 重新计数
+        st = processor_mod.get_stable_board_state()
+        self.assertEqual(st["frames"], 1)
+        self.assertEqual(st["board"], other)
+
+
+class _ProbeEngine:
+    """带难度探测的假引擎：记录 get_bestmove 的 movetime_ms 并返回合法着法。"""
+
+    def __init__(self, probe, move="h2e2"):
+        self.probe = probe
+        self.move = move
+        self.calls = []
+        self.probe_calls = []
+        self.done = threading.Event()
+
+    def probe_position(self, fen, side, **kwargs):
+        self.probe_calls.append({"fen": fen, "side": side, **kwargs})
+        return dict(self.probe)
+
+    def get_bestmove(self, fen, side, callback=None, **kwargs):
+        self.calls.append({"fen": fen, "side": side, **kwargs})
+        self.done.set()
+        return self.move, fen, []
+
+    def stop_analysis(self):
+        pass
+
+
+class TestAdaptiveThinkingInProcessor(unittest.TestCase):
+    """processor 按探测难度决定思考时间，并把难度传给自动走子。"""
+
+    def setUp(self):
+        processor_mod.reset_stability()
+        processor_mod.reset_illegal_storm()
+        self.addCleanup(processor_mod.reset_stability)
+        self.addCleanup(processor_mod.reset_illegal_storm)
+        self.published = []
+        orig = message_bus.publish
+        message_bus.publish = lambda msg: self.published.append(msg)
+        self.addCleanup(setattr, message_bus, "publish", orig)
+
+    def _run(self, probe, *, forced_sync=False):
+        self.published.clear()
+        board = _start_rows()
+        fen, _ = utils.convert_array_to_fen(board, True)
+        checker = _FakeChecker()
+        checker.is_red = True
+        checker.side_flipped = False
+        checker.in_settlement_screen = False
+        checker.last_pvs = None
+        engine = _ProbeEngine(probe)
+        proc = ChessProcess.__new__(ChessProcess)
+        proc.checker = checker
+        proc.engine = engine
+        proc.history = SimpleNamespace(clear=lambda: None, get_moves_str=lambda: "")
+        proc.context = SimpleNamespace(
+            base_fen=None,
+            get_engine_params=lambda: {"depth": "20", "goParam": "depth", "movetime": "3000"},
+        )
+        proc._analysis_seq = 0
+        proc.recognizer = None
+        state = SimpleNamespace(board_array=board, board_status=SimpleNamespace(is_new_game=False))
+        proc._get_engine_move(fen, "", state, None, forced_sync=forced_sync)
+        self.assertTrue(engine.done.wait(3.0))
+        deadline = time.time() + 2.0
+        move_msg = None
+        while time.time() < deadline:
+            for msg in self.published:
+                if msg.type == MessageType.MOVE_CODE:
+                    move_msg = msg
+            if move_msg is not None:
+                break
+            time.sleep(0.01)
+        return engine, move_msg, board
+
+    def test_hard_position_thinks_longer_than_easy(self):
+        easy_engine, easy_msg, _ = self._run({"lines": 3, "gap": 400})
+        hard_engine, hard_msg, _ = self._run({"lines": 3, "gap": 5})
+        easy_ms = easy_engine.calls[0]["movetime_ms"]
+        hard_ms = hard_engine.calls[0]["movetime_ms"]
+        # 开局（32 子）阶段系数 0.25：明显着法 ~1.7s，候选接近 ~2.6s，困难应更长
+        self.assertLess(easy_ms, hard_ms)
+        self.assertLessEqual(easy_ms, 2000)
+        self.assertGreaterEqual(hard_ms, 2400)
+        for msg in (easy_msg, hard_msg):
+            self.assertIsNotNone(msg)
+            self.assertEqual(msg.content, "h2e2")
+            self.assertEqual(msg.kwargs["auto_execute"], True)
+        self.assertLess(easy_msg.kwargs["difficulty"], hard_msg.kwargs["difficulty"])
+        self.assertEqual(easy_msg.kwargs["think_ms"], easy_ms)
+        self.assertEqual(hard_msg.kwargs["think_ms"], hard_ms)
+        self.assertEqual(easy_msg.kwargs["confirm_sec"], 0.0)
+
+    def test_forced_sync_requires_confirmation_and_probes(self):
+        engine, msg, board = self._run({"lines": 1, "gap": None}, forced_sync=True)
+        self.assertGreaterEqual(len(engine.probe_calls), 1)
+        self.assertIsNotNone(msg)
+        # 唯一应着 → 难度极低（但仍受 1.2s 下限约束）
+        self.assertLessEqual(msg.kwargs["difficulty"], 0.05)
+        self.assertGreaterEqual(engine.calls[0]["movetime_ms"], 1200)
+        # 强制同步后的推荐要求自动走子点击前额外复核 1 秒
+        self.assertEqual(msg.kwargs["confirm_sec"], processor_mod.FORCE_SYNC_STABLE_SEC)
+        self.assertEqual(msg.kwargs["board_array"], board)
+
+    def test_probe_failure_falls_back_to_default_difficulty(self):
+        class _NoProbeEngine(_ProbeEngine):
+            def probe_position(self, *a, **k):
+                raise RuntimeError("probe boom")
+
+        board = _start_rows()
+        fen, _ = utils.convert_array_to_fen(board, True)
+        checker = _FakeChecker()
+        checker.is_red = True
+        checker.in_settlement_screen = False
+        checker.last_pvs = None
+        engine = _NoProbeEngine({"lines": 3, "gap": 5})
+        proc = ChessProcess.__new__(ChessProcess)
+        proc.checker = checker
+        proc.engine = engine
+        proc.history = SimpleNamespace(clear=lambda: None, get_moves_str=lambda: "")
+        proc.context = SimpleNamespace(base_fen=None, get_engine_params=lambda: {})
+        proc._analysis_seq = 0
+        proc.recognizer = None
+        state = SimpleNamespace(board_array=board, board_status=SimpleNamespace(is_new_game=False))
+        proc._get_engine_move(fen, "", state, None)
+        self.assertTrue(engine.done.wait(3.0))
+        # 探测异常不致命：仍按默认难度（0.5 × 开局系数 0.35）给出思考时间
+        ms = engine.calls[0]["movetime_ms"]
+        self.assertTrue(1200 <= ms <= 3500, ms)
 
 
 if __name__ == "__main__":

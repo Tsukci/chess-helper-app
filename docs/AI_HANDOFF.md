@@ -1,7 +1,7 @@
 # AI 交接文档（AI_HANDOFF）
 
 > 目的：让下一个接手的 AI（或开发者）在**不重新摸索**的情况下理解、运行、调试并继续开发本项目。
-> 最后更新：2026-12-29 00:40（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
+> 最后更新：2026-12-29 01:00（北京时间）。配套文档：[`CONFIG.md`](./CONFIG.md)（配置逐项说明）、[`../README.md`](../README.md)（项目简介）、[`../retrain/work/NOTES.md`](../retrain/work/NOTES.md)（棋子模型训练记录，历史文档）。
 
 ---
 
@@ -10,8 +10,8 @@
 - **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。默认只读屏幕；**「自动走子」模式（`auto_play`，默认关闭，仅在用户手动点界面按钮开启时生效）用系统鼠标事件替用户点棋盘落子**（`app/chess/auto_player.py`），不注入游戏进程、不改游戏内存。
 - **仓库**：`D:\Doubao\chess-helper-app`；远端 `https://github.com/Tsukci/chess-helper-app.git`，分支 `main`（另有远端分支 `ui-MatteRetro`，非主线，勿误推）。
 - **运行环境**：Windows 11，物理屏 2520×1680、缩放 175%（Qt 逻辑 1440×960）；Python 3.10.22，虚拟环境 `.venv`（其 `base_prefix` 是共享 conda 环境 `D:\miniconda\envs\myenv`，**不要删除/改动该 conda 环境**）；依赖锁定见 `requirements-windows-lock.txt`。
-- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。**2026-12-28 深夜完成第三轮**（见 §6.4）：清理没用的功能/文件（`retrain` 117 MB → 385 KB，删除死代码、无引用资源、49 个诊断脚本、1062 张旧标注截图）+ 新增「自动走子」模式 + 界面精简为 5 类控件；离线单元测试 **80 项**通过，合成窗口上的真实鼠标点击端到端自测通过。**2026-12-29 00:05–00:16 在用户授权的真实 JJ 对局中实测自动走子并首胜**（黑方、15 着、+2000 铜钱），同时发现并修复「裸 FEN 后引擎只分析锚点/开局」的回归，见 §6.5。**2026-12-29 00:18–00:33 落子节奏随机化**（落子前等待 0.35–1.40 s、起点→落点 0.08–0.30 s，见 §6.6）：免费场 2 胜后试 5000 场 1 局负（残局识别抖动误判致败，金币 5000→0），单元测试 **82 项**。
-- **提交状态（均为本地 commit，未推送 GitHub）**：`38fe09c`→`7f0164e`→`1c0a3b7` 已提交（优化/修复/看门狗）；**最新一轮（清理 + 自动走子 + 精简 UI + 文档）在工作区，待提交**；详见 §11。
+- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。**2026-12-28 深夜完成第三轮**（见 §6.4）：清理没用的功能/文件（`retrain` 117 MB → 385 KB，删除死代码、无引用资源、49 个诊断脚本、1062 张旧标注截图）+ 新增「自动走子」模式 + 界面精简为 5 类控件；离线单元测试 **80 项**通过，合成窗口上的真实鼠标点击端到端自测通过。**2026-12-29 00:05–00:16 在用户授权的真实 JJ 对局中实测自动走子并首胜**（黑方、15 着、+2000 铜钱），同时发现并修复「裸 FEN 后引擎只分析锚点/开局」的回归，见 §6.5。**2026-12-29 00:18–00:33 落子节奏随机化**（落子前等待 0.35–1.40 s、起点→落点 0.08–0.30 s，见 §6.6）：免费场 2 胜后试 5000 场 1 局负（残局识别抖动误判致败，金币 5000→0）。**2026-12-29 00:38 起：人类化节奏 + 残局误判防护**（见 §6.7）：引擎思考时间按难度自适应（0.6 s MultiPV 探测分差 × 阶段系数；默认 depth 20 下简单 ~1.6 s、困难 ~5.2 s）、落子前等待加长并按难度伸缩（简单 0.90–1.80 s / 困难 2.00–3.50 s）、提子→落点间隔加长到 0.22–0.62 s；新增「画面稳定闸门 / 强制同步稳定门槛 / 自动走子等待期间持续复核」四层防护；单元测试 **107 项**。
+- **提交状态（均为本地 commit，未推送 GitHub）**：`38fe09c`→`7f0164e`→`1c0a3b7`（优化/修复/看门狗）→`0f126b5`（清理 + 自动走子 + 精简 UI）→`73426e2`（裸 FEN 回归修复 + auto_player 日志）→`03913ba`（随机落子节奏）已提交；**本轮（人类化节奏 + 误判防护 + 文档）在工作区，待提交**；详见 §11。
 - **最容易踩的坑**：
   1. 坐标有两套：`board_coords` 是 **800×900 归一化画布坐标**；`regions.board` 是**物理屏幕像素**。
   2. 日志在 `C:\Users\<你>\Library\Logs\chess-helper-app\`（不是 AppData）；DEBUG/print 只在 stdout。启动阶段另有 `[startup] ... ms` INFO 日志。
@@ -19,7 +19,7 @@
   4. 窗口/进程 PID、hwnd 都是易变的，文档里的旧 ID 不能当常量用。
   5. 不要动用户的 v2rayN；GitHub 直连较慢但可通，push 卡住先查网络而不是改代理软件。
   6. 已有实例在跑时再次启动会被单实例锁拦下（弹窗提示后退出）；「定时清理重启」会先释放锁再拉起新进程，不会自杀。
-  7. 自动走子默认关闭；开启后只在「识别到的局面 == 推荐时的局面」且游戏窗口在前台、两个点击点未被遮挡时才点（先点起点、再点终点两次左键），否则放弃并在界面顶部提示短句、日志记录原因。游戏若只认拖拽需改 `AutoPlayer._click` 序列。**实局测试时不要让其它窗口（包括 WorkBuddy 自己）盖住 JJ 窗口**：mss 截到被遮挡画面会让识别持续丢帧（助手不会误点，但整局不会出着）。
+  7. 自动走子默认关闭；开启后只在「识别到的局面 == 推荐时的局面」且游戏窗口在前台、两个点击点未被遮挡时才点（先点起点、再点终点两次左键），否则放弃并在界面顶部提示短句、日志记录原因。落子前等待（简单 0.9–1.8 s / 困难 2.0–3.5 s）与两次点击间隔（0.22–0.62 s）随机且加长；等待期间持续采样原始识别画面，发现与推荐局面持续不一致会提前放弃。游戏若只认拖拽需改 `AutoPlayer._click` 序列。**实局测试时不要让其它窗口（包括 WorkBuddy 自己）盖住 JJ 窗口**：mss 截到被遮挡画面会让识别持续丢帧（助手不会误点，但整局不会出着）。
 
 ---
 
@@ -87,17 +87,17 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 |---|---|---|
 | `main.py` | 程序入口；单实例锁（`acquire_instance_lock`，重复启动弹窗退出）、`cv2.setNumThreads(2)`、引擎文件复制、`[startup]` 计时日志、全局线程异常钩子、Qt 启动 | `main()`（约 130 行） |
 | `ui/main_window.py` | 主窗口（约 1350 行，2026-12-28 精简）：中间行「开始」+「自动走子：关/开」（`auto_play_btn`，checkable）；底行「退出」「定位」+ 参数 `−`/数字/`+`（只调 `depth` 1–200）；线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`）、手动两点定位器 `ManualPositioner`、自动走子桥接（`_auto_play_latest_board/_auto_play_board_region/_auto_play_game_titles/_auto_play_notify` 提供依赖，`check_queue` 把 `MOVE_CODE` 交给 `AutoPlayer.submit`） | `MainWindow.__init__`（29）、`on_increase_param/on_decrease_param`（344/356）、`_refresh_auto_play_btn/on_toggle_auto_play`（370/377）、`on_start/on_stop`（401/413）、`check_queue`（484）、`on_reposition`（722）、`_schedule_auto_restart`（752）、`_start_watchdog`（763）、`_auto_restart(reason)`（793）、`on_exit/closeEvent`（909/928）、`ManualPositioner`（991） |
-| `chess/auto_player.py` | **自动走子（2026-12-28 新增，约 600 行）**：`move_to_cells(move, is_red)`（红在下 `(9-sr,sc,9-er,ec)`；黑在下 `(sr,8-sc,er,8-ec)`）、`cell_to_screen(row,col,region,board_coords)`（与 `recognizer.map_grid_centers` 同一线性映射，800×900 画布）、`validate_move_on_board`（起点非空且属于我方、终点非己方棋子）、`board_signature/boards_equal`、`WindowsInputAPI`（ctypes：`WindowFromPoint`/`GetAncestor(GA_ROOT)`/`GetWindowTextW`/`EnumWindows`/`GetForegroundWindow`/`SetForegroundWindow`/`BringWindowToTop`/`AttachThreadInput`，非 Windows `available=False`）、`PynputClicker`、`AutoPlayer`（后台线程 `auto-player`；全部外部依赖可注入便于测试） | `AutoPlayer.submit(move, is_red, board, auto_execute=True)`、`set_enabled/cancel_pending/wait_idle/shutdown`；常量 `CLICK_DELAY_SEC=0.25`、`BETWEEN_CLICKS_SEC=0.12`、`VERIFY_TIMEOUT_SEC=3.0`、`MAX_ATTEMPTS=2`、`ACTIVATE_WAIT_SEC=0.25`；界面短句「自动走子: 无法定位棋盘 / 坐标换算失败 / 游戏窗口不可用 / 鼠标控制器不可用」「自动走子未生效,请检查窗口」；成功日志「自动走子: {move} 已点击执行（第 N 次尝试）」 |
+| `chess/auto_player.py` | **自动走子（2026-12-28 新增，约 600 行）**：`move_to_cells(move, is_red)`（红在下 `(9-sr,sc,9-er,ec)`；黑在下 `(sr,8-sc,er,8-ec)`）、`cell_to_screen(row,col,region,board_coords)`（与 `recognizer.map_grid_centers` 同一线性映射，800×900 画布）、`validate_move_on_board`（起点非空且属于我方、终点非己方棋子）、`board_signature/boards_equal`、`WindowsInputAPI`（ctypes：`WindowFromPoint`/`GetAncestor(GA_ROOT)`/`GetWindowTextW`/`EnumWindows`/`GetForegroundWindow`/`SetForegroundWindow`/`BringWindowToTop`/`AttachThreadInput`，非 Windows `available=False`）、`PynputClicker`、`AutoPlayer`（后台线程 `auto-player`；全部外部依赖可注入便于测试） | `AutoPlayer.submit(move, is_red, board, auto_execute=True, difficulty=None, confirm_sec=0.0)`、`_click_delay_range(difficulty)`、`_wait_before_click(board, low, high, confirm_sec)`（等待期间持续采样局面）、`set_enabled/cancel_pending/wait_idle/shutdown`；常量 `CLICK_DELAY_MIN/MAX_SEC=0.90/1.80`（简单）、`CLICK_DELAY_HARD_MIN/MAX_SEC=2.00/3.50`（困难）、`MOVE_SETTLE 0.06–0.14`、`CLICK_HOLD 0.04–0.09`、`BETWEEN_CLICKS_MIN/MAX_SEC=0.22/0.62`、`BOARD_CHANGE_CONFIRM_SEC=0.35`、`RESTORE_DELAY_SEC=0.25`、`VERIFY_TIMEOUT_SEC=3.0`、`MAX_ATTEMPTS=2`、`ACTIVATE_WAIT_SEC=0.25`；界面短句「自动走子: 无法定位棋盘 / 坐标换算失败 / 游戏窗口不可用 / 鼠标控制器不可用」「自动走子未生效,请检查窗口」；成功日志「自动走子: {move} 已点击执行（第 N 次尝试）」 |
 | `ui/board_display.py` | 助手自己的棋盘绘制（棋子、箭头、动画、皮肤底图切换）；`paintEvent` 在 132 行附近 | `BoardDisplay` |
 | `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`auto_play`（bool，默认 false，持久化；`analysis_mode` 字段已删）、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却）与**看门狗信号文件**（`restart_request_path` / `write_restart_request` / `clear_restart_request`，`RESTART_REQUEST_FILENAME = restart_request.txt`） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求/信号文件函数 |
 | `chess/board_locator.py` | **最复杂模块（约 1700 行，81 KB）**：窗口查找（Win32/macOS）、DPI 换算、棋盘区域定位、格线/圆盘/Hough 检测、实时区域解析、窗口移动监控 | `find_game_window`（约 250）、`find_window_by_title_windows`（197）、`resolve_current_board_region`（1025）、`_detect_jj_grid`（1071）、`_detect_grid_hough`（1355）、`monitor_window_movement`（1560 附近）、初始定位写 `regions`（993） |
 | `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布，`map_grid_centers`）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理（cv2 掩码 + 1/4 缩略中值背景）、整图奶油色掩码 `_cream_mask` 复用 | `recognize_piece_from_grid`（约 120–430）、`map_grid_centers`、`_cream_mask` / `_disc_center` / `_snap_edge_center`、`_mask_hint_overlay` |
 | `chess/piece_recognizer.py` | ONNX Runtime 封装（16 类，80×80 输入）；**线程限流与关闭自旋的修复点** | `ChessPieceRecognizer.__init__`（8，SessionOptions 在 28–37）、`recognize_batch`（108） |
-| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发；`_get_engine_move` 在分析所用局面上算中文着法，`MOVE_CODE` 的 `kwargs` 带 `is_red`、`auto_execute=True`、`board_array` 快照供自动走子校验（旧 `request_alternative_move`「变招」已删） | `start_process_worker`、`process_worker`（694 附近）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`、`result_handler_worker` |
+| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发；`_get_engine_move` 在分析所用局面上算中文着法，`MOVE_CODE` 的 `kwargs` 带 `is_red`、`auto_execute=True`、`board_array` 快照、`difficulty`、`think_ms`、`confirm_sec` 供自动走子校验/控速（旧 `request_alternative_move`「变招」已删）。**2026-12-29 新增**：时域投票确认帧 `VOTE_CONFIRM_FRAMES=3`；画面稳定度跟踪 `update_stability/get_stable_board_state/wait_for_board_stable/reset_stability`（`STABLE_MIN_FRAMES=3`、`STABLE_MIN_SEC=0.42`、`FORCE_SYNC_STABLE_SEC=1.0`、`FORCE_SYNC_MIN_FRAMES=5`）；跨帧非法风暴状态 `_ILLEGAL_STATE`（`reset_illegal_storm`，修复旧代码把状态放实例属性导致 `same_as_prev` 永不生效的问题）；`run_analysis` 先过稳定闸门 → `engine.probe_position`（0.6 s MultiPV=3）→ `pace.estimate_difficulty/adaptive_think_ms` → `get_bestmove(..., movetime_ms=think_ms)`；强制同步后传 `forced_sync=True`（更长稳定门槛 + `confirm_sec=1.0`） | `start_process_worker`、`_process_image`（`update_stability` 调用点）、`_handle_illegal_board`（强制同步）、`_get_engine_move`（`run_analysis` 内稳定闸门/探测/思考时间）、`_temporal_vote`、`wait_for_board_stable` |
 | `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程（手动刷新 `manual_trigger/manually_capture_once` 已于 2026-12-28 删除） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
-| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调、**`_position` 永远忽略 moves 只发裸 FEN**（根除非法着法致引擎 `CRITICAL ERROR: Illegal move` 退出）、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_position`、`_maybe_request_app_restart`、`resolve_go_command`、`get_bestmove` |
-| `chess/history.py` | 走子历史与 FEN 锚点（中断恢复） | `MoveHistory` |
+| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 基础预算；movetime 1–60 s）、`think_range_ms`（简单/困难上下限）、`describe_engine_budget`（UI tooltip，显示区间）、`probe_position`（0.6 s MultiPV=3 快速探测，返回 `{'lines','scores','gap'}`，异常/超时返回 `{}`）、`parse_multipv_scores`、`get_bestmove(..., movetime_ms=None)`（不传按配置换算，传了用本轮难度换算值）、FEN/着法解析、bestmove 回调、**`_position` 永远忽略 moves 只发裸 FEN**（根除非法着法致引擎 `CRITICAL ERROR: Illegal move` 退出）、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_position`、`_maybe_request_app_restart`、`resolve_go_command`、`think_range_ms`、`probe_position`、`get_bestmove` |
+| `chess/pace.py` | **人类化节奏刻度（2026-12-29 新增，纯计算）**：`count_pieces(board, fen)`、`phase_factor(pieces)`（开局 ≥28 子 0.25、23–27 子 0.70、残局 ≤9 子 0.8、其余 1.0）、`gap_to_difficulty(gap_cp, lines)`（分差 8→难度 1，260→0；唯一应着 0.03）、`estimate_difficulty(board, probe, is_red, fen)`、`adaptive_think_ms(engine_params, difficulty)`（基础预算 × `0.55 + 1.2×难度`，钳制 1200–9000 ms）、常量 `PROBE_MS=600`、`PROBE_MULTIPV=3`、`THINK_EASY_FACTOR=0.55`、`THINK_HARD_FACTOR=1.75` | `estimate_difficulty`、`adaptive_think_ms`、`gap_to_difficulty` |
 | `chess/hash_checker.py` | 稳定帧/dHash 过滤（连续模式每帧入队，主要用于重试/手动路径） | `filter_stable_frame` |
 | `chess/marker_detector.py` | 棋盘标记点（`.` 提示点等）检测 | — |
 | `chess/border_detector.py` | 棋盘边框/直线检测（定位辅助，33 KB） | — |
@@ -106,7 +106,7 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希（`compute_image_hash`：numpy 输入走 cv2 快速 dHash，PIL 输入走 imagehash）、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
 | `tools/single_instance.py` | 单实例锁：Windows 命名 mutex（进程退出/崩溃自动释放），其它平台临时锁文件；`SingleInstanceLock`、`acquire_instance_lock` / `release_instance_lock`、`show_already_running_message` | `SingleInstanceLock.acquire/release` |
 | `tools/restart_watchdog.py` | 独立看门狗进程（新增）：0.4 s 轮询 `restart_request.txt`；收到请求 → 等旧助手退出（最多 8 s，超时强杀）→ 删请求 → `spawn_new_app`（venv `pythonw`/`python` 交替、最多 4 次、每次观察 1.5 s，输出写 `logs/app_spawn.log`）→ 退出；无请求且助手消失即退出。日志 `%APPDATA%\ChessHelper\logs\watchdog.log` | `run_watchdog`、`spawn_new_app`、`_spawn_once`、`_python_candidates`、`is_process_alive/terminate_process` |
-| `tests/` | 纯逻辑单元测试（unittest，**82 项**，离线约 1–2 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁、自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves、**自动走子 19 项**（`test_auto_player.py`：着法→格→屏幕坐标、合法性校验、禁用/非 auto_execute 拒绝、非运行态拒绝、成功点击序列与光标复位、重复推荐去重、局面过期放弃、被遮挡放弃、后台窗口激活后点击、无效时重试两次并通知、关闭后停止点击、随机延迟区间与随机性、流程首段等待落在区间内） | `python -m unittest discover -s tests -t . -v` |
+| `tests/` | 纯逻辑单元测试（unittest，**107 项**，离线约 3 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算/`parse_multipv_scores`/`think_range_ms`（`test_engine_budget.py` 9 项）、配置合并、checker 合法走子、FEN 校验、单实例锁、自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves、**自动走子 26 项**（`test_auto_player.py`：坐标/合法性/点击序列/去重/过期/遮挡/激活/重试/关闭/随机区间/等待期间持续复核与单帧抖动容忍/难度伸缩等待/confirm_sec 延长等待）、**节奏刻度 10 项**（`test_pace.py`：子数、阶段系数、分差→难度、开局封顶、中局难易对比、思考时间伸缩与钳制）、**处理器稳定闸门与自适应思考 9 项**（`test_processor.py`：无帧放行、连续帧+时长门槛、异局面不确认、画面变化重置计数、难度→思考时间、强制同步 `confirm_sec`、探测失败回退） | `python -m unittest discover -s tests -t . -v` |
 | `.github/workflows/ci.yml` | GitHub Actions：Windows runner 上 py_compile + 单元测试（仅装测试所需轻量依赖） | — |
 | `tools/log_config.py` | 日志器封装（`log_viewer.py` 无引用，2026-12-28 删除） | — |
 | `themes/` | `dark.qss` / `light.qss` / `theme_manager.py`（`toggle_theme()` 已删；界面无换肤入口，改主题只能改配置 `theme`） | — |
@@ -261,15 +261,15 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - **触发链路**：`processor._get_engine_move` 发布 `MessageType.MOVE_CODE`（`kwargs` 含 `is_red`、`auto_execute=True`、`board_array` 快照）→ `MainWindow.check_queue` 刷新箭头后调 `self.auto_player.submit(move, is_red, expected_board or self._latest_board_array, auto_execute)`。
 - **`AutoPlayer.submit` 闸门**（任一不满足即返回 `False`，不产生点击）：`enabled`（用户开关）→ `_is_active()`（`MainWindow.is_running`）→ `auto_execute` 为真 → `validate_move_on_board`（起点非空、起点属于走子方、终点非己方棋子）→ 签名 `(board_signature(board), move, is_red)` 不等于 `_last_sig`（已成功执行过的推荐）也不等于 `_pending.signature`（排队中的同一推荐）。
 - **后台线程 `auto-player` 的 `_handle_job`**：
-  1. 等随机延迟 `CLICK_DELAY_MIN_SEC=0.35`–`CLICK_DELAY_MAX_SEC=1.40` s（`_pause` 内 `self._rng.uniform`，让画面稳定且每步落子节奏不固定），日志「自动走子: {move} 随机等待 X.XXs 后落子」；
+  1. 按难度随机等待并持续复核：`_click_delay_range(difficulty)` 在「简单 `CLICK_DELAY 0.90–1.80 s` ↔ 困难 `CLICK_DELAY_HARD 2.00–3.50 s`」间线性插值，`_wait_before_click(board, low, high, confirm_sec)` 每 `VERIFY_INTERVAL_SEC` 采样 `board_provider()`：与推荐局面不一致且持续 `BOARD_CHANGE_CONFIRM_SEC=0.35 s` → 提前放弃（日志「自动走子放弃: 推荐 … 等待期间局面变化或识别不稳定」）；`confirm_sec>0`（强制同步后的推荐）时要求一致持续到 `confirm_sec`。通过后日志「自动走子: {move} 难度 X.XX 随机等待 X.XXs 后落子」；
   2. 每次尝试开头做局面校验：`board_provider()` 取当前识别局面，`boards_equal(current, job.board)` 不一致 → 日志「自动走子放弃: 推荐 … 已过期（局面已变化）」并放弃（用户手走了、对手走了、识别抖动都属此类）；
   3. 坐标：`region = _auto_play_board_region()`（优先 `capture_manager.board_locator.resolve_current_board_region()`，否则 `platform_detector` 当前窗口），`board_coords = context.board_coords`，`cell_to_screen` 换算两个点；region 缺失/坐标表不足 9×10 → 提示「自动走子: 无法定位棋盘」或「自动走子: 坐标换算失败」；
   4. `_ensure_target_visible((src, dst))`：`WindowsInputAPI` 可用且游戏标题非空时，先查 `foreground_title()` 与两点处最上层根窗口标题 `window_title_at`，都必须是游戏标题（`platform_detector.game_titles[platform]`：JJ=`["JJ象棋"]`、TT=`["天天象棋"]`，忽略大小写/首尾空格）才算通过；否则 `find_windows(titles)` + `activate_window(hwnd)`（`SW_RESTORE/SW_SHOW`→`SetForegroundWindow`，失败用 `AttachThreadInput` 借前台线程重试），等 `ACTIVATE_WAIT_SEC=0.25 s` 后复查；仍不通过 → 提示「自动走子: 游戏窗口不可用」。非 Windows 或标题表为空时直接放行；
-  5. 取 `PynputClicker`（懒创建；失败提示「自动走子: 鼠标控制器不可用」）；记录 `get_position()` 原位 → 移动到起点、随机停留 `MOVE_SETTLE 0.04–0.09 s`、按下、随机按压 `CLICK_HOLD 0.03–0.06 s`、抬起 → 随机「起点→落点」间隔 `BETWEEN_CLICKS 0.08–0.30 s`（日志「自动走子: {move} 起点→落点随机间隔 X.XXs」）→ 同法点终点 → `RESTORE_DELAY_SEC=0.25 s` → 光标移回原位（`finally` 再保险移回一次）；
+  5. 取 `PynputClicker`（懒创建；失败提示「自动走子: 鼠标控制器不可用」）；记录 `get_position()` 原位 → 移动到起点、随机停留 `MOVE_SETTLE 0.06–0.14 s`、按下、随机按压 `CLICK_HOLD 0.04–0.09 s`、抬起 → 随机「起点→落点」间隔 `BETWEEN_CLICKS 0.22–0.62 s`（日志「自动走子: {move} 起点→落点随机间隔 X.XXs」）→ 同法点终点 → `RESTORE_DELAY_SEC=0.25 s` → 光标移回原位（`finally` 再保险移回一次）；
   6. `_wait_for_board_change(old_board)`：每 `VERIFY_INTERVAL_SEC=0.1 s` 查 `board_provider()`，`VERIFY_TIMEOUT_SEC=3.0 s` 内局面与点击前不同即成功 → `_last_sig = signature`、日志「自动走子: {move} 已点击执行（第 N 次尝试）」；否则「自动走子: 点击 {move} 后棋盘未变化（第 N 次尝试）」并按当前局面重新校验后重试，最多 `MAX_ATTEMPTS=2` 次；仍不行 → 提示「自动走子未生效,请检查窗口」。
 - **退出/停止**：`on_stop` 调 `cancel_pending()`；`on_exit`/`closeEvent` 调 `shutdown()`（置 `_shutdown`、清队列、`join(1.5)`）；正在点击的那一次最多在下一轮校验退出。
 - **失败提示**：界面顶部走 `message_bus.publish(Message(MessageType.STATUS, 短句))`（`update_text` 是 18pt 大字，放不下长句，故 `_fail(text, ui_text)` 日志写长句、界面用短句）；所有关键事件用 `app.tools.log_config.get_logger("app.chess.auto_player")` 写 INFO 日志、同时 `print`。
-- **随机节奏（2026-12-29 00:18 新增）**：`AutoPlayer(..., rng=None)` 可注入 `random.Random`；`_pause(low, high, label)` 在区间内随机取值（区间两端都为 0 时退化为固定值，测试即如此）；`RESTORE_DELAY_SEC=0.25 s`、`ACTIVATE_WAIT_SEC=0.25 s`、`VERIFY_TIMEOUT_SEC=3.0 s` 仍固定。
+- **随机节奏（2026-12-29 00:18 新增，00:38 加长并按难度伸缩）**：`AutoPlayer(..., rng=None)` 可注入 `random.Random`；`_random_between(low, high)` / `_pause(low, high, label)` 在区间内随机取值（区间两端都为 0 时退化为固定值，测试即如此）；落子前等待按 `difficulty`（来自 `MOVE_CODE.kwargs`，由 `pace.estimate_difficulty` 算出）在简单/困难区间之间插值；`RESTORE_DELAY_SEC=0.25 s`、`ACTIVATE_WAIT_SEC=0.25 s`、`VERIFY_TIMEOUT_SEC=3.0 s` 仍固定。`board_provider`（`MainWindow._auto_play_latest_board`）优先返回 `processor.get_stable_board_state()` 的**新鲜原始识别画面**（不受 checker 是否接受影响；无帧时才退回 `_latest_board_array`）。
 - **局限**：① 假定游戏是「点起点→点终点」；若只认拖拽需改 `_click` 序列；② 游戏窗口标题必须是平台标题之一，被微信合并成「微信」时 `blocked()` 恒为真且 `find_windows` 找不到 → 跳过并提示（与 §5.2 的识别打分兜底不同，自动走子不做「微信」泛标题匹配）；③ 点击期间鼠标会被移走再放回，期间不要抢鼠标。
 
 ---
@@ -432,6 +432,31 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - **5000 场 1 局（负，金币 5000→0，报名费 5000）**：00:30 开局，前 35 着左右正常（复盘曲线中局红优 +51）。00:31:45–00:31:52 最后 7 秒识别连续报「检测到多步变化 / 棋子N数量增加 / 非法移动：只有一个格子变化」并两次「强制同步」；00:31:45 的 FEN 把黑马误认在 d5（实际 g7），00:31:47 的 FEN 才恢复（黑马 g7、红兵 e5）。引擎给出 `b9a7`，助手 00:31:50 点击执行；对手随即 `f9f0` 车沉底配合 g7 马将死（结算界面标「列马车」），00:31:52 引擎在 `.../1RBAKrB2` 返回空招 `''`，00:31:56 进入结算「负」。**结论：不是超时（当时双方均剩 5 分多钟），不是随机延迟导致；是残局阶段识别抖动/错误 FEN 喂给引擎 + 强制同步后仍沿用旧局面推荐，导致误判致败**（待修，见 §10）。
 - 失局截图：`D://WorkBuddyData//docs//chess-5000-loss-20261229.png`。
 
+### 6.7 2026-12-29 00:38 起：人类化节奏（思考随难度变化、随机时间加长）+ 残局误判四层防护（工作区待提交）
+
+**需求（用户原话）**：「你继续刚才的任务，还有你思考的时间都太短了，要模拟人下棋，简单的步子时间短难的步子长，还有这两个随机时间都要长」。
+
+**A. 难度自适应思考时间（`app/chess/pace.py` + `engine.probe_position` + `processor._get_engine_move`）**
+- 每步先 `probe_position(..., probe_ms=600, multipv=3)`：解析 `info ... multipv N score cp/mate` 得 `{'lines','scores','gap'}`（`parse_multipv_scores`），探测后立即把 MultiPV 恢复为 1；探测异常/超时返回 `{}` 不致命。
+- `gap_to_difficulty(gap, lines)`：唯一候选 0.03；`clamp((260-gap)/252, 0, 1)`（gap=8→1，gap≥260→0）；`estimate_difficulty = 基础难度 × phase_factor`（≥28 子 0.25、23–27 子 0.70、≤9 子 0.8、其余 1.0），结果 [0.02, 0.97]。
+- `adaptive_think_ms(params, d) = clamp(基础预算 × (0.55 + 1.2×d), 1200, 9000)`，基础预算仍由 `resolve_go_command` 算（depth 20 → 3000 ms）。默认 depth 20：d=0 → 1650 ms、d=0.5 → 3450 ms、d=1 → 5250 ms；`get_bestmove(..., movetime_ms=think_ms)` 用本轮显式时间。
+- 真实 Pikafish 验证（00:45）：开局 FEN probe `{'lines': 3, 'scores': [31, 21, 29], 'gap': 10}`，探测耗时 0.60 s；中局 FEN `{'lines': 3, 'scores': [-466, -482, -470], 'gap': 16}`；随后 `get_bestmove` 按 `movetime_ms` 正常返回。tooltip 变为「depth 20 → 思考 1.6–5.2 秒（简单快、困难慢）」（离屏冒烟确认）。
+- 日志：`节奏: 难度 0.34 → 思考 2.9s (probe lines=3, gap=10, forced_sync=False)`；`MOVE_CODE.kwargs` 新增 `difficulty`、`think_ms`、`confirm_sec`。
+
+**B. 随机等待加长并按难度伸缩（`auto_player.py`）**
+- 落子前等待：简单 0.90–1.80 s、困难 2.00–3.50 s（按 `difficulty` 线性插值，`_click_delay_range`）；提子→落点间隔 0.22–0.62 s；移鼠停留 0.06–0.14 s；按压 0.04–0.09 s。
+- 体验估算（depth 20、含 0.6 s 探测 + 投票/闸门约 1 s）：开局步 ≈ 0.6+2.5+1.1~2.2+1.0 ≈ 5.2–6.3 s；中局困难步 ≈ 0.6+4.9+1.9~3.3+1.0 ≈ 8.4–9.8 s；强制同步后额外 +1 s 稳定门槛 ~10–11 s（始终低于开局 13 s 步时）。
+
+**C. 残局误判四层防护（针对 §6.6 的 5000 场失局）**
+1. **时域投票确认帧 2 → 3**（`VOTE_CONFIRM_FRAMES=3`，约 0.54 s @5.5fps）：2 帧动画过渡不再被锁存成新棋盘。
+2. **引擎分析前稳定闸门**（`wait_for_board_stable`）：推荐所依据的局面必须连续稳定 ≥3 帧且 ≥0.42 s；强制同步后 ≥5 帧且 ≥1.0 s（`FORCE_SYNC_*`）；等待中若 `is_stale()` 立即放弃；超时则继续分析但记 WARNING（由自动走子端复核）。
+3. **强制同步要求局面稳定够久**：修复了「`_last_illegal_array` / `_illegal_storm_start` 放在每帧新建的 `ChessProcess` 实例上、实际永远不生效」的问题（改存模块级 `_ILLEGAL_STATE`，有效状态经 `reset_illegal_storm()` 清空）；同一候选局面须连续稳定 `FORCE_SYNC_STABLE_SEC=1.0 s` 才允许强制同步（一直跳变时阈值 6 帧、>12 帧兜底，不永久卡死）；强制同步触发的分析带 `forced_sync=True` → 推荐 `confirm_sec=1.0`。
+4. **自动走子等待期间持续复核**：`board_provider` 改用原始识别画面（`get_stable_board_state()`，哪怕 checker 仍卡在旧/错局面也能看出画面已恢复）；等待期间每 0.1 s 采样，与推荐局面不一致且持续 0.35 s 即放弃（单帧抖动不会误放弃）；`confirm_sec` 要求一致持续到该时长才点击。
+
+**未解决/边界**：① 若某格识别被缓存锁成错误棋子并稳定存在数秒，上述稳定性检查无法分辨（需要识别层二次全量复核，后续待做）；② 探测+正式分析共两次引擎搜索，每步多约 0.6 s；③ 节奏参数未在真实对局验证，需实测后调区间。
+
+**验证**：`py_compile` 通过；`unittest` **107 项 OK**（+25：`test_pace.py` 10、`test_auto_player.py` +5、`test_processor.py` +7、`test_engine_budget.py` +3）；真实 Pikafish 探测/出招脚本通过；离屏 UI 冒烟通过（tooltip、按钮切「自动走子：开」、配置写 `auto_play: true`、`_auto_play_latest_board` 返回稳定画面）。
+
 ---
 
 ## 7. 已知问题、限制与坑（按优先级）
@@ -520,8 +545,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **82 项**，含自动走子 21 项）；FEN 校验、配置合并等也覆盖。
-- [x] 引擎默认参数评估：保持默认 `depth 20` 显示，实际按 3 秒限时（12-28 23:00 由 8 秒调低，§6.3），参数悬停 tooltip 说明实际耗时。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **107 项**，含自动走子 26 项、节奏刻度 10 项、处理器稳定闸门 9 项）；FEN 校验、配置合并等也覆盖。
+- [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
 **工程 / 分发**
@@ -533,7 +558,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [x] **自动走子实局验证**（2026-12-29 完成，见 §6.5/§6.6）：JJ 接受「点起点→点终点」两次左键；标题为「JJ象棋」；落子前等待与两次点击间隔均已随机化；实测记录见 §6.6。
 - [x] 清理没用的内容（2026-12-28 深夜，§6.4）：调试残留、死代码、无引用资源、重训中间文件、从没用过的按钮/菜单。
 - [ ] 可选：把 `auto_play` 加进 `docs/CONFIG.md` 示例截图/说明之外的用户手册（目前 CONFIG 已有字段说明）；评估是否需要在自动走子时同时禁用「手动」复盘箭头。
-- [ ] **修复残局识别抖动导致的误判出招**（2026-12-29 5000 场失局，§6.6）：残局快走时识别出现「多步变化/强制同步」，错误局面喂给引擎 → 致败着。待做：引擎分析前要求局面连续稳定 N 帧；强制同步后首两次分析冷却；自动走子校验改用「连续多帧一致的当前局面」为基准。
+- [x] **残局识别抖动误判防护（第一版，§6.7）**：投票 3 帧、引擎分析前稳定闸门（普通 3 帧/0.42 s，强制同步 5 帧/1.0 s）、强制同步稳定门槛 1.0 s（并修复跨帧状态失效）、自动走子等待期间持续复核原始识别画面 + `confirm_sec`。
+- [ ] **实局验证新节奏与防护**（需用户授权/自行启动）：在免费场观察思考时间（简单/困难）、落子等待与间隔是否符合预期、开局步时是否够用；若某格被缓存锁成错误棋子持续数秒导致误判，补「识别层二次全量复核」或 FEN 合理性复核。
 
 ---
 

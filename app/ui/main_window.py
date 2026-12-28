@@ -383,6 +383,15 @@ class MainWindow(QMainWindow):
         print(f"自动走子: {'开启' if enabled else '关闭'}", flush=True)
 
     def _auto_play_latest_board(self):
+        # 优先用处理器里的「原始识别稳定画面」（不受 checker 是否已接受该帧影响）：
+        # 强制同步把误认局面锁进 checker 后，真实画面恢复也能被自动走子复核出来。
+        try:
+            from app.chess.processor import get_stable_board_state
+            st = get_stable_board_state()
+            if st.get("board") is not None and st.get("fresh"):
+                return [row[:] for row in st["board"]]
+        except Exception:
+            pass
         b = self._latest_board_array
         return [row[:] for row in b] if b else None
 
@@ -527,6 +536,8 @@ class MainWindow(QMainWindow):
                             result.kwargs.get('is_red', True),
                             expected_board or self._latest_board_array,
                             auto_execute=result.kwargs.get('auto_execute', True),
+                            difficulty=result.kwargs.get('difficulty'),
+                            confirm_sec=result.kwargs.get('confirm_sec', 0.0),
                         )
                     except Exception as e:
                         print(f"自动走子提交失败: {e}", flush=True)

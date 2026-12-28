@@ -3,6 +3,13 @@ from app.chess.message import Message, MessageType, MessageContent, TurnState
 from app.chess.message_bus import message_bus
 from app.chess.context import context
 from app.chess.checker import BoardStatus
+from app.chess.auto_player import boards_equal
+from app.chess.pace import (
+    PROBE_MS,
+    PROBE_MULTIPV,
+    adaptive_think_ms,
+    estimate_difficulty,
+)
 from app.tools import utils
 from app.tools.log_config import get_logger
 from pprint import pformat
@@ -12,10 +19,11 @@ import threading, queue, time
 
 logger = get_logger(__name__)
 
-# 时域锁存：深红皮肤下单帧识别会在两个变体间跳变（颜色翻/光环呼吸），
+# 时域锁存：深红皮肤下单帧识别会在两个变体间跳变（颜色翻/光环呼吸/走子动画），
 # 逐帧喂给 checker 会导致轮次判断反复翻转、界面不停刷新。
-# 只有"同一新画面连续出现 2 帧"才切换锁存状态；单帧误判与交替抖动永远不被采纳，
-# 真实走棋在连续 2 帧确认后一次性生效（延迟约 0.4-0.6 秒）。
+# 只有"同一新画面连续出现 3 帧"才切换锁存状态（约 0.5 秒 @5.5fps）：
+# 1 帧抖动和 2 帧动画过渡都不会被采纳；真实走棋在确认后一次性生效。
+VOTE_CONFIRM_FRAMES = 3
 _VOTE_LOCK = threading.Lock()
 _VOTE_STATE = None
 _VOTE_PEND = None
@@ -43,11 +51,102 @@ def _temporal_vote(board, massive):
         else:
             _VOTE_PEND = [row[:] for row in board]
             _VOTE_COUNT = 1
-        if _VOTE_COUNT >= 2:
+        if _VOTE_COUNT >= VOTE_CONFIRM_FRAMES:
             _VOTE_STATE = [row[:] for row in board]
             _VOTE_PEND = None
             _VOTE_COUNT = 0
         return [row[:] for row in _VOTE_STATE]
+
+
+# ---- 画面稳定度跟踪（原始识别帧，独立于 checker 是否接受） ----
+# 用途：
+#   1. 引擎分析前要求「推荐所依据的局面」连续稳定若干帧/若干秒（过滤动画/抖动帧）；
+#   2. 自动走子点击前用这里的当前画面局面（而非 checker 认可状态）复核推荐未过期；
+#   3. 强制同步前后要求局面已稳定一段时间，避免把动画过渡帧锁存成新棋盘。
+_STABILITY_LOCK = threading.Lock()
+_STABILITY = {"board": None, "since": 0.0, "frames": 0, "updated": 0.0}
+
+STABLE_MIN_FRAMES = 3            # 普通分析前：同一局面至少连续 3 帧
+STABLE_MIN_SEC = 0.42            # 普通分析前：至少稳定 0.42 秒
+FORCE_SYNC_STABLE_SEC = 1.0      # 强制同步前 / 强制同步后分析前：至少稳定 1 秒
+FORCE_SYNC_MIN_FRAMES = 5
+STABILITY_FRESH_SEC = 1.5        # 超过这么久没有新帧就认为跟踪数据过期
+STABILITY_WAIT_TIMEOUT = 2.5     # 等局面稳定的最长时间
+
+
+def reset_stability():
+    """清空稳定度跟踪（结算画面/重新开始识别时调用）。"""
+    with _STABILITY_LOCK:
+        _STABILITY.update(board=None, since=0.0, frames=0, updated=0.0)
+
+
+def update_stability(board, ts=None):
+    """每识别出一帧棋盘就调用：记录同一局面连续出现的帧数与起始时间。"""
+    if board is None:
+        return
+    now = time.time() if ts is None else float(ts)
+    with _STABILITY_LOCK:
+        prev = _STABILITY["board"]
+        if prev is not None and board == prev:
+            _STABILITY["frames"] += 1
+            _STABILITY["updated"] = now
+        else:
+            _STABILITY["board"] = [row[:] for row in board]
+            _STABILITY["since"] = now
+            _STABILITY["frames"] = 1
+            _STABILITY["updated"] = now
+
+
+def get_stable_board_state() -> dict:
+    """当前稳定度快照：board / frames / seconds（已稳定时长）/ fresh（是否新鲜）。"""
+    with _STABILITY_LOCK:
+        snap = {
+            "board": [row[:] for row in _STABILITY["board"]] if _STABILITY["board"] else None,
+            "since": _STABILITY["since"],
+            "frames": _STABILITY["frames"],
+            "updated": _STABILITY["updated"],
+        }
+    now = time.time()
+    snap["seconds"] = (now - snap["since"]) if snap["since"] else 0.0
+    snap["fresh"] = bool(snap["updated"]) and (now - snap["updated"]) <= STABILITY_FRESH_SEC
+    return snap
+
+
+def wait_for_board_stable(snapshot, *, min_frames: int = STABLE_MIN_FRAMES,
+                          min_sec: float = STABLE_MIN_SEC,
+                          timeout: float = STABILITY_WAIT_TIMEOUT,
+                          abort=None) -> bool:
+    """等待 ``snapshot`` 成为「连续稳定的当前画面」。
+
+    返回 True = 已确认稳定（跟踪器从未收到帧时也直接放行，便于离线/测试）；
+    False = 超时或 abort() 为真。调用方自行决定超时后是否继续。
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if abort is not None and abort():
+            return False
+        st = get_stable_board_state()
+        if not st["updated"] or not st["fresh"]:
+            # 没有任何帧数据（离线测试/未启动识别）或帧已过期（刚重启/画面丢失）：
+            # 没有可核对的新鲜画面，直接放行，避免卡住首次推荐
+            return True
+        if st["board"] is not None and \
+                st["frames"] >= min_frames and st["seconds"] >= min_sec:
+            if snapshot is None or boards_equal(st["board"], snapshot):
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+# ---- 非法局面风暴雨计数（跨帧共享；ChessProcess 每帧新建实例，不能放实例属性） ----
+_ILLEGAL_LOCK = threading.Lock()
+_ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0}
+
+
+def reset_illegal_storm():
+    with _ILLEGAL_LOCK:
+        _ILLEGAL_STATE.update(prev=None, same_since=0.0, storm_start=0.0)
 
 
 @dataclass
@@ -105,6 +204,7 @@ class ChessProcess:
             # 2.1 结算画面检测（包括 board=None 的情况）
             was_settlement = self.checker.in_settlement_screen
             if self.checker.check_settlement(board, is_massive_change):
+                reset_stability()
                 return BoardAnalysisState(timestamp=capture_time, is_settlement_screen=True)
             if was_settlement and board is not None:
                 # board reappeared after settlement: re-anchor to the live window
@@ -117,6 +217,9 @@ class ChessProcess:
             # 识别失败且不在结算状态，直接返回
             if board is None:
                 return BoardAnalysisState(timestamp=capture_time)
+
+            # 记录画面稳定度（原始识别帧；供引擎分析前确认 / 自动走子点击前复核）
+            update_stability(board, capture_time if capture_time else None)
 
             # 2.2 检查棋盘状态
             status = self.checker.check_board(
@@ -240,6 +343,11 @@ class ChessProcess:
                  logger.debug("重置丢帧计数 (原因: ValidStatus)")
             self.checker.consecutive_drops = 0
 
+        # 有效状态（含局面重复）说明非法风暴结束：清掉跨帧的非法候选跟踪
+        if not (status.is_illegal_board or status.is_illegal_change
+                or status.is_history_mismatch or status.is_multi_step):
+            reset_illegal_storm()
+
         # 3. 局面重复 (高频状态，优先检查)
         if status.is_same_board:
             return self._handle_same_board(state)
@@ -308,8 +416,6 @@ class ChessProcess:
 
     def _handle_illegal_board(self, state):
         status = state.board_status
-        if status is not None and not status.is_illegal_board:
-            self._illegal_storm_start = None
         if status is not None:
             message = status.message
             logger.warning(f"转入非法状态处理，原因: {message}")
@@ -321,26 +427,39 @@ class ChessProcess:
             # --- 强制同步逻辑 ---
             # 只要是连续非法，无论原因是什么，都进行计数
             self.checker.consecutive_drops += 1
-            logger.debug(f"连续丢帧计数: {self.checker.consecutive_drops}")
+            drops = self.checker.consecutive_drops
+            logger.debug(f"连续丢帧计数: {drops}")
 
-            if self.checker.consecutive_drops > 2:
-                # 识别抖动会让数组在两个变体间跳变；优先等连续两帧相同再同步，
-                # 长时间不稳定时放宽阈值，避免永久卡死
-                arr = state.board_array
-                prev = getattr(self, '_last_illegal_array', None)
-                self._last_illegal_array = [r[:] for r in arr] if arr else None
+            now = time.time()
+            arr = state.board_array
+            with _ILLEGAL_LOCK:
+                prev = _ILLEGAL_STATE["prev"]
                 same_as_prev = prev is not None and arr is not None and prev == arr
-                threshold = 2 if same_as_prev else 6
-            else:
-                threshold = 2
-            if self.checker.consecutive_drops > threshold:
+                if arr is None:
+                    _ILLEGAL_STATE["same_since"] = 0.0
+                elif same_as_prev:
+                    if not _ILLEGAL_STATE["same_since"]:
+                        _ILLEGAL_STATE["same_since"] = now
+                else:
+                    _ILLEGAL_STATE["same_since"] = now
+                _ILLEGAL_STATE["prev"] = [r[:] for r in arr] if arr else None
+                same_since = _ILLEGAL_STATE["same_since"]
+            same_seconds = (now - same_since) if same_since else 0.0
+
+            # 同一候选局面连续出现才考虑同步（过滤动画过渡帧）：
+            #   * 连续相同的候选：丢帧 > 2 且该候选已稳定 FORCE_SYNC_STABLE_SEC 秒；
+            #   * 一直来回跳变不稳定：放宽到 > 6 帧（或 > 12 帧强制兜底），避免永久卡死。
+            threshold = 2 if (drops > 2 and same_as_prev) else 6
+            stable_enough = (not same_as_prev) or same_seconds >= FORCE_SYNC_STABLE_SEC or drops > 12
+            if drops > threshold and stable_enough:
                 # 非法局面（棋子数量/位置非法）不能强制同步
                 if status.is_illegal_board:
-                    now = time.time()
-                    start = getattr(self, '_illegal_storm_start', None)
-                    if start is None:
-                        self._illegal_storm_start = now
-                    elif now - start > 6.0:
+                    with _ILLEGAL_LOCK:
+                        start = _ILLEGAL_STATE["storm_start"]
+                        if not start:
+                            _ILLEGAL_STATE["storm_start"] = now
+                            start = now
+                    if now - start > 6.0:
                         # 增量缓存/锁存可能把一次误判锁死；超时后全量重识别自救
                         logger.warning("非法局面持续超过6秒，清空识别缓存与锁存重新识别")
                         try:
@@ -348,16 +467,20 @@ class ChessProcess:
                         except Exception as e:
                             logger.debug(f"reset cache failed: {e}")
                         _temporal_vote(None, True)
-                        self._illegal_storm_start = now
+                        with _ILLEGAL_LOCK:
+                            _ILLEGAL_STATE["storm_start"] = now
                     logger.debug(f"拒绝强制同步(非法局面)，继续重试。: {message}")
                     self.context.discard_before_timestamp = time.time()
                     message_bus.publish(Message(MessageType.RETRY_CAPTURE, message))
                     return BoardAnalysisState()
                 
                 # 非法移动可以强制同步
-                logger.debug("触发强制同步(非法移动)! 强制接受当前局面.")
+                logger.debug(
+                    f"触发强制同步(非法移动)! 强制接受当前局面（已稳定 {same_seconds:.2f}s，丢帧 {drops}）."
+                )
                 self.checker.force_sync_board(state.board_array)
                 self.checker.consecutive_drops = 0
+                reset_illegal_storm()
                 message = "触发强制同步，重置Checker状态"
                 
 
@@ -394,8 +517,12 @@ class ChessProcess:
                     ))
                     return BoardAnalysisState()
                 
-                # 否则（对方走棋 或 无法判断的非法移动），默认触发引擎分析
-                return self._get_engine_move(fen_str, "", state, callback, is_newgame_override=True)
+                # 否则（对方走棋 或 无法判断的非法移动），默认触发引擎分析。
+                # forced_sync=True：引擎侧会要求该局面再稳定一段时间才出招，
+                # 自动走子点击前也会额外复核（防止把误认的过渡局面当成真实棋局）。
+                return self._get_engine_move(
+                    fen_str, "", state, callback, is_newgame_override=True, forced_sync=True
+                )
             
             # --- 非强制同步的非法局面处理 ---
             self.context.discard_before_timestamp = time.time()  # 过滤旧帧
@@ -502,7 +629,7 @@ class ChessProcess:
                 return False
         return True
 
-    def _get_engine_move(self, fen_str, moves, state, callback, is_newgame_override=False) -> BoardAnalysisState:
+    def _get_engine_move(self, fen_str, moves, state, callback, is_newgame_override=False, forced_sync=False) -> BoardAnalysisState:
         # 获取引擎着法 (异步多线程版)
 
         # 红黑翻面后旧历史坐标系作废：清空历史并按新局面送引擎
@@ -580,13 +707,73 @@ class ChessProcess:
                     logger.debug("跳过过期分析请求（已有更新局面）")
                     return
 
+                # ① 局面稳定闸门：推荐所依据的局面必须已连续稳定若干帧/秒
+                #    （普通：3 帧且 ≥0.42s；强制同步后：5 帧且 ≥1.0s），过滤动画/抖动帧
+                if forced_sync:
+                    gate_frames, gate_sec = FORCE_SYNC_MIN_FRAMES, FORCE_SYNC_STABLE_SEC
+                else:
+                    gate_frames, gate_sec = STABLE_MIN_FRAMES, STABLE_MIN_SEC
+                confirmed = wait_for_board_stable(
+                    analysis_board, min_frames=gate_frames, min_sec=gate_sec, abort=is_stale
+                )
+                if is_stale():
+                    logger.debug("局面稳定等待期间已有更新局面，跳过过期分析")
+                    return
+                if not confirmed:
+                    logger.warning(
+                        f"局面稳定确认超时（{gate_frames} 帧 / {gate_sec:.2f}s），继续分析但自动走子会复核: "
+                        f"{verify_fen}"
+                    )
+                elif gate_sec >= FORCE_SYNC_STABLE_SEC:
+                    logger.info(f"强制同步后局面稳定复核通过（≥{gate_sec:.1f}s），按该局面分析")
+
+                # ② 快速探测难度 → 本轮思考时间（简单的步子快、难的局面想得久）
+                probe = None
+                probe_fn = getattr(self.engine, "probe_position", None)
+                if callable(probe_fn):
+                    try:
+                        probe = probe_fn(
+                            engine_fen,
+                            is_red,
+                            use_startpos=use_startpos,
+                            probe_ms=PROBE_MS,
+                            multipv=PROBE_MULTIPV,
+                            abort_check=is_stale,
+                        )
+                    except Exception as e:
+                        logger.debug(f"难度探测异常（按默认难度处理）: {e}")
+                        probe = None
+                if is_stale():
+                    return
+                probe = probe if isinstance(probe, dict) else None
+                difficulty = estimate_difficulty(
+                    analysis_board,
+                    probe,
+                    is_red,
+                    fen=engine_fen if not use_startpos else None,
+                )
+                engine_params = {}
+                param_getter = getattr(self.context, "get_engine_params", None)
+                if callable(param_getter):
+                    try:
+                        engine_params = param_getter() or {}
+                    except Exception:
+                        engine_params = {}
+                think_ms = adaptive_think_ms(engine_params, difficulty)
+                logger.info(
+                    f"节奏: 难度 {difficulty:.2f} → 思考 {think_ms / 1000:.1f}s "
+                    f"(probe lines={probe.get('lines') if probe else '?'}, "
+                    f"gap={probe.get('gap') if probe else '?'}, forced_sync={forced_sync})"
+                )
+
                 # [Watchdog] 启动看门狗定时器，防止引擎计算超时卡死
                 # 设定30秒超时（比引擎内部35秒超时提前5秒panic）
                 watchdog_timer = threading.Timer(30.0, self.engine.stop_analysis)
                 watchdog_timer.start()
                 
                 try:
-                    # 执行阻塞式分析（引擎只吃当前局面的裸 FEN，不再传历史 moves）
+                    # 执行阻塞式分析（引擎只吃当前局面的裸 FEN，不再传历史 moves；
+                    # movetime_ms 为按难度换算好的本轮思考时间）
                     move, fen, pvs = self.engine.get_bestmove(
                         engine_fen,
                         is_red,
@@ -596,6 +783,7 @@ class ChessProcess:
                         moves=None,
                         multipv=1,
                         abort_check=is_stale,
+                        movetime_ms=think_ms,
                     )
                 finally:
                     # 无论成功或异常，必须取消定时器
@@ -634,12 +822,17 @@ class ChessProcess:
 
                 message_bus.publish(Message(MessageType.MOVE_TEXT, chinese_move))
                 # board_array / auto_execute 供「自动走子」使用：
-                # 只对主推荐着法自动点击；局面快照用于点击前校验推荐未过期
+                # 只对主推荐着法自动点击；局面快照用于点击前校验推荐未过期；
+                # difficulty 决定落子前随机等待的伸缩；confirm_sec 为点击前要求
+                # 局面保持稳定一致的最短时间（强制同步后的额外复核）。
                 message_bus.publish(Message(
                     MessageType.MOVE_CODE, move,
                     is_red=is_red,
                     auto_execute=True,
                     board_array=[row[:] for row in analysis_board] if analysis_board else None,
+                    difficulty=difficulty,
+                    think_ms=think_ms,
+                    confirm_sec=FORCE_SYNC_STABLE_SEC if forced_sync else 0.0,
                 ))
                 message_bus.publish(Message(MessageType.STATUS, "推荐走法："))
                 

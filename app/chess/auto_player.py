@@ -14,8 +14,11 @@
   * 校验两个点击点都落在游戏窗口上（被遮挡时先尝试把游戏窗口提到前台，
     仍不行则放弃）；
   * 点击后等待识别局面变化；若没变化可重试一次（重试前同样重新校验局面）；
-  * 每次落子前的等待、两次点击间隔、鼠标停留/按压时长都在给定区间内随机取值，
-    让落子节奏不固定（避免每步间隔一模一样）。
+  * 落子前先按「难度」随机等待：简单局面 0.9–1.8 秒，困难局面 2.0–3.5 秒
+    （难度由 processor 按引擎探测结果传入）；等待期间持续采样当前画面局面，
+    若与推荐局面持续不一致（超过 BOARD_CHANGE_CONFIRM_SEC）立即放弃；
+  * 「提子（起点）→ 落子（终点）」两次点击的间隔随机 0.22–0.62 秒，
+    鼠标停留/按压时长同样随机，整体落子节奏接近人手下棋。
 """
 from __future__ import annotations
 
@@ -278,19 +281,23 @@ class AutoPlayer:
 
     # 以下 *_MIN_SEC / *_MAX_SEC 为随机区间（含端点），每次动作独立取值，
     # 让落子频率/点击节奏不固定；测试里把区间两端都设为 0 即可完全确定。
-    CLICK_DELAY_MIN_SEC = 0.35    # 推荐出来先稍等，确保局面/画面稳定
-    CLICK_DELAY_MAX_SEC = 1.40
-    MOVE_SETTLE_MIN_SEC = 0.04    # 鼠标移到目标点后停留
-    MOVE_SETTLE_MAX_SEC = 0.09
-    CLICK_HOLD_MIN_SEC = 0.03     # 按下到抬起
-    CLICK_HOLD_MAX_SEC = 0.06
-    BETWEEN_CLICKS_MIN_SEC = 0.08  # 起点（提子）与终点（落子）两次点击间隔，与落子间隔一样随机
-    BETWEEN_CLICKS_MAX_SEC = 0.30
-    RESTORE_DELAY_SEC = 0.25     # 点完后等游戏接收，再把光标移回原位
-    VERIFY_TIMEOUT_SEC = 3.0     # 等待识别到棋盘变化的最长时间
-    VERIFY_INTERVAL_SEC = 0.1
-    MAX_ATTEMPTS = 2             # 点击后棋盘没变化时最多再试一次
-    ACTIVATE_WAIT_SEC = 0.25     # 把游戏窗口提到前台后的等待
+    # 落子前等待按难度在「简单区间 ↔ 困难区间」之间线性插值（见 _click_delay_range）
+    CLICK_DELAY_MIN_SEC = 0.90       # 简单局面：落子前随机等待下限
+    CLICK_DELAY_MAX_SEC = 1.80       # 简单局面：上限
+    CLICK_DELAY_HARD_MIN_SEC = 2.00  # 困难局面：下限
+    CLICK_DELAY_HARD_MAX_SEC = 3.50  # 困难局面：上限
+    MOVE_SETTLE_MIN_SEC = 0.06       # 鼠标移到目标点后停留
+    MOVE_SETTLE_MAX_SEC = 0.14
+    CLICK_HOLD_MIN_SEC = 0.04        # 按下到抬起
+    CLICK_HOLD_MAX_SEC = 0.09
+    BETWEEN_CLICKS_MIN_SEC = 0.22    # 起点（提子）与终点（落子）两次点击间隔，同样随机
+    BETWEEN_CLICKS_MAX_SEC = 0.62
+    RESTORE_DELAY_SEC = 0.25         # 点完后等游戏接收，再把光标移回原位
+    VERIFY_TIMEOUT_SEC = 3.0         # 等待识别到棋盘变化的最长时间
+    VERIFY_INTERVAL_SEC = 0.1        # 等待期间采样间隔
+    BOARD_CHANGE_CONFIRM_SEC = 0.35  # 等待期间局面持续不一致多久才判定失效
+    MAX_ATTEMPTS = 2                 # 点击后棋盘没变化时最多再试一次
+    ACTIVATE_WAIT_SEC = 0.25         # 把游戏窗口提到前台后的等待
 
     def __init__(
         self,
@@ -343,8 +350,13 @@ class AutoPlayer:
             self._pending = None
             self._cv.notify_all()
 
-    def submit(self, move: str, is_red: bool, board, auto_execute: bool = True) -> bool:
-        """主推荐消息到达时调用（线程安全）。返回是否受理。"""
+    def submit(self, move: str, is_red: bool, board, auto_execute: bool = True,
+               difficulty: Optional[float] = None, confirm_sec: float = 0.0) -> bool:
+        """主推荐消息到达时调用（线程安全）。返回是否受理。
+
+        ``difficulty``（0–1）决定落子前随机等待的长短；``confirm_sec`` > 0 时
+        要求点击前局面保持与推荐一致至少这么久（强制同步后的额外复核）。
+        """
         if not auto_execute or not self._enabled or not self._is_active():
             return False
         cells, err = validate_move_on_board(move, is_red, board)
@@ -354,6 +366,14 @@ class AutoPlayer:
         sig = (board_signature(board), move, bool(is_red))
         if sig == self._last_sig:
             return False
+        try:
+            diff = max(0.0, min(1.0, float(difficulty))) if difficulty is not None else 0.0
+        except (TypeError, ValueError):
+            diff = 0.0
+        try:
+            confirm = max(0.0, float(confirm_sec or 0.0))
+        except (TypeError, ValueError):
+            confirm = 0.0
         with self._cv:
             if self._pending is not None and self._pending.get("signature") == sig:
                 return False
@@ -363,6 +383,8 @@ class AutoPlayer:
                 "board": [row[:] for row in board],
                 "signature": sig,
                 "cells": cells,
+                "difficulty": diff,
+                "confirm_sec": confirm,
             }
             self._cv.notify_all()
         return True
@@ -402,21 +424,71 @@ class AutoPlayer:
         if seconds and seconds > 0:
             time.sleep(seconds)
 
-    def _pause(self, low: float, high: float, label: str = "") -> float:
-        """在 [low, high] 内随机等一小段（low == high 时退化为固定值）。"""
+    def _random_between(self, low: float, high: float) -> float:
+        """在 [low, high] 内取一个随机值（low == high 时退化为固定值）。"""
         try:
             low = max(0.0, float(low))
             high = max(0.0, float(high))
             if high < low:
                 low, high = high, low
-            seconds = self._rng.uniform(low, high) if high > low else low
+            return self._rng.uniform(low, high) if high > low else low
         except Exception:
-            seconds = 0.0
+            return 0.0
+
+    def _pause(self, low: float, high: float, label: str = "") -> float:
+        """在 [low, high] 内随机等一小段（low == high 时退化为固定值）。"""
+        seconds = self._random_between(low, high)
         if seconds > 0:
             self._sleep(seconds)
         if label and seconds > 0:
             logger.debug(f"自动走子: {label} {seconds:.2f}s")
         return seconds
+
+    def _click_delay_range(self, difficulty: float):
+        """难度 0→简单区间，难度 1→困难区间，中间线性插值。"""
+        try:
+            d = max(0.0, min(1.0, float(difficulty or 0.0)))
+        except (TypeError, ValueError):
+            d = 0.0
+        low = self.CLICK_DELAY_MIN_SEC + (self.CLICK_DELAY_HARD_MIN_SEC - self.CLICK_DELAY_MIN_SEC) * d
+        high = self.CLICK_DELAY_MAX_SEC + (self.CLICK_DELAY_HARD_MAX_SEC - self.CLICK_DELAY_MAX_SEC) * d
+        low, high = max(0.0, low), max(0.0, high)
+        if high < low:
+            low, high = high, low
+        return low, high
+
+    def _wait_before_click(self, board, low: float, high: float, confirm_sec: float = 0.0):
+        """落子前等待：按难度随机时长内持续采样画面，确认局面仍与推荐一致。
+
+        返回 ``(随机等待值, 是否可以继续点击)``；等待期间若发现当前画面局面与推荐
+        不一致且持续 ``BOARD_CHANGE_CONFIRM_SEC`` 秒，或助手被关闭，则返回 False。
+        """
+        delay = self._random_between(low, high)
+        try:
+            target = max(delay, max(0.0, float(confirm_sec or 0.0)))
+        except (TypeError, ValueError):
+            target = delay
+        if target <= 0:
+            return delay, True
+        deadline = time.monotonic() + target
+        diff_since = None
+        while True:
+            if not self._is_active():
+                return delay, False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._sleep(min(self.VERIFY_INTERVAL_SEC, remaining))
+            cur = self._safe_board()
+            if cur is not None and not boards_equal(cur, board):
+                now = time.monotonic()
+                if diff_since is None:
+                    diff_since = now
+                elif now - diff_since >= self.BOARD_CHANGE_CONFIRM_SEC:
+                    return delay, False
+            else:
+                diff_since = None
+        return delay, True
 
     def _emit(self, text: str):
         logger.info(text)
@@ -538,10 +610,20 @@ class AutoPlayer:
     def _handle_job(self, job: dict):
         move = job["move"]
         board = job["board"]
+        difficulty = float(job.get("difficulty") or 0.0)
+        confirm_sec = float(job.get("confirm_sec") or 0.0)
         if not self._is_active():
             return
-        delay = self._pause(self.CLICK_DELAY_MIN_SEC, self.CLICK_DELAY_MAX_SEC)
-        logger.info(f"自动走子: {move} 随机等待 {delay:.2f}s 后落子")
+        low, high = self._click_delay_range(difficulty)
+        delay, still_valid = self._wait_before_click(board, low, high, confirm_sec)
+        if not still_valid:
+            if self._is_active():
+                logger.info(f"自动走子放弃: 推荐 {move} 等待期间局面变化或识别不稳定")
+            return
+        logger.info(
+            f"自动走子: {move} 难度 {difficulty:.2f} 随机等待 {delay:.2f}s 后落子"
+            + (f"（局面复核 {confirm_sec:.1f}s）" if confirm_sec > 0 else "")
+        )
 
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             if not self._is_active():

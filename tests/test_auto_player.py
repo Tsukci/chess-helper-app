@@ -156,6 +156,8 @@ class AutoPlayerTests(unittest.TestCase):
         )
         player.CLICK_DELAY_MIN_SEC = 0.0
         player.CLICK_DELAY_MAX_SEC = 0.0
+        player.CLICK_DELAY_HARD_MIN_SEC = 0.0
+        player.CLICK_DELAY_HARD_MAX_SEC = 0.0
         player.MOVE_SETTLE_MIN_SEC = 0.0
         player.MOVE_SETTLE_MAX_SEC = 0.0
         player.CLICK_HOLD_MIN_SEC = 0.0
@@ -213,6 +215,7 @@ class AutoPlayerTests(unittest.TestCase):
         player, _ = self._make_player(state=state, clicker=clicker)
         player.CLICK_DELAY_MIN_SEC = 0.05
         player.CLICK_DELAY_MAX_SEC = 0.05
+        player.BOARD_CHANGE_CONFIRM_SEC = 0.02
         self.assertTrue(player.submit("h2e2", True, state["board"]))
         state["board"] = make_board(with_cannon=False)  # 推荐过期：局面已变
         self.assertTrue(player.wait_idle(1.0))
@@ -280,6 +283,49 @@ class AutoPlayerTests(unittest.TestCase):
         time.sleep(0.15)
         self.assertEqual(clicker.clicks, [])
 
+    def test_stale_board_during_wait_aborts_early(self):
+        """等待期间画面持续变成别的局面 → 不等满随机时长就放弃，不点击。"""
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+        player, _ = self._make_player(state=state, clicker=clicker)
+        player.CLICK_DELAY_MIN_SEC = 0.8
+        player.CLICK_DELAY_MAX_SEC = 0.8
+        player.VERIFY_INTERVAL_SEC = 0.02
+        player.BOARD_CHANGE_CONFIRM_SEC = 0.12
+        started = time.monotonic()
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        time.sleep(0.08)
+        state["board"] = make_board(with_cannon=False)
+        self.assertTrue(player.wait_idle(1.5))
+        elapsed = time.monotonic() - started
+        self.assertEqual(clicker.clicks, [])
+        self.assertLess(elapsed, 0.7)  # 在 0.8s 等待结束前就放弃
+
+    def test_single_frame_glitch_does_not_cancel_wait(self):
+        """单帧抖动（一闪而过、很快恢复一致）不应导致放弃等待。"""
+        state = {"board": make_board()}
+        clicker = FakeClicker()
+
+        def on_click(count, _pos):
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        player, notify_calls = self._make_player(state=state, clicker=clicker)
+        player.CLICK_DELAY_MIN_SEC = 0.3
+        player.CLICK_DELAY_MAX_SEC = 0.3
+        player.VERIFY_INTERVAL_SEC = 0.02
+        player.BOARD_CHANGE_CONFIRM_SEC = 0.12
+        self.assertTrue(player.submit("h2e2", True, state["board"]))
+        time.sleep(0.06)
+        good = state["board"]
+        state["board"] = make_board(with_cannon=False)  # 只闪一下
+        time.sleep(0.03)
+        state["board"] = good
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 2)
+        self.assertEqual(notify_calls, [])
+
     def test_random_delay_pause_varies_within_range(self):
         import random
 
@@ -301,23 +347,92 @@ class AutoPlayerTests(unittest.TestCase):
         import random
 
         state = {"board": make_board()}
+        first_click_at = {}
 
         def on_click(count, _pos):
+            if count == 1:
+                first_click_at["t"] = time.monotonic()
             if count == 2:
                 state["board"] = make_board(with_cannon=False)
 
         clicker = FakeClicker(on_click=on_click)
         player, _ = self._make_player(state=state, clicker=clicker, rng=random.Random(7))
-        recorded = []
-        player._sleep = lambda s: recorded.append(s)
-        player.CLICK_DELAY_MIN_SEC = 0.3
-        player.CLICK_DELAY_MAX_SEC = 0.6
+        player.CLICK_DELAY_MIN_SEC = 0.25
+        player.CLICK_DELAY_MAX_SEC = 0.35
+        player.VERIFY_INTERVAL_SEC = 0.02
+        started = time.monotonic()
         self.assertTrue(player.submit("h2e2", True, state["board"]))
         self.assertTrue(player.wait_idle(2.0))
         self.assertEqual(len(clicker.clicks), 2)
-        # 第一段等待（点击前的随机延迟）必须落在配置区间内
-        self.assertGreaterEqual(recorded[0], 0.3)
-        self.assertLessEqual(recorded[0], 0.6)
+        # 第一段等待（点击前的随机延迟）确实发生在首次点击之前
+        waited = first_click_at["t"] - started
+        self.assertGreaterEqual(waited, 0.24)
+        self.assertLessEqual(waited, 0.9)
+
+    def test_default_delay_ranges_are_longer_and_difficulty_scaled(self):
+        # 两个随机时间都比之前更长：落子前等待（简单 0.9–1.8 / 困难 2.0–3.5）与提子→落子间隔（0.22–0.62）
+        self.assertGreaterEqual(AutoPlayer.CLICK_DELAY_MIN_SEC, 0.9)
+        self.assertGreaterEqual(AutoPlayer.CLICK_DELAY_HARD_MAX_SEC, 3.0)
+        self.assertGreater(AutoPlayer.CLICK_DELAY_HARD_MIN_SEC, AutoPlayer.CLICK_DELAY_MIN_SEC)
+        self.assertGreaterEqual(AutoPlayer.BETWEEN_CLICKS_MIN_SEC, 0.2)
+        self.assertGreaterEqual(AutoPlayer.BETWEEN_CLICKS_MAX_SEC, 0.5)
+        state = {"board": make_board()}
+        player, _ = self._make_player(state=state)
+        player.CLICK_DELAY_MIN_SEC = AutoPlayer.CLICK_DELAY_MIN_SEC
+        player.CLICK_DELAY_MAX_SEC = AutoPlayer.CLICK_DELAY_MAX_SEC
+        player.CLICK_DELAY_HARD_MIN_SEC = AutoPlayer.CLICK_DELAY_HARD_MIN_SEC
+        player.CLICK_DELAY_HARD_MAX_SEC = AutoPlayer.CLICK_DELAY_HARD_MAX_SEC
+        easy = player._click_delay_range(0.0)
+        mid = player._click_delay_range(0.5)
+        hard = player._click_delay_range(1.0)
+        self.assertEqual(easy, (AutoPlayer.CLICK_DELAY_MIN_SEC, AutoPlayer.CLICK_DELAY_MAX_SEC))
+        self.assertEqual(hard, (AutoPlayer.CLICK_DELAY_HARD_MIN_SEC, AutoPlayer.CLICK_DELAY_HARD_MAX_SEC))
+        self.assertTrue(easy[0] < mid[0] < hard[0])
+        self.assertTrue(easy[1] < mid[1] < hard[1])
+        # 越界难度被钳制
+        self.assertEqual(player._click_delay_range(-1.0), easy)
+        self.assertEqual(player._click_delay_range(9.0), hard)
+
+    def test_submit_passes_difficulty_and_confirm_to_wait(self):
+        state = {"board": make_board()}
+        player, _ = self._make_player(state=state)
+        player.CLICK_DELAY_MIN_SEC = 0.9
+        player.CLICK_DELAY_MAX_SEC = 1.8
+        player.CLICK_DELAY_HARD_MIN_SEC = 2.0
+        player.CLICK_DELAY_HARD_MAX_SEC = 3.5
+        captured = {}
+
+        def fake_wait(board, low, high, confirm_sec=0.0):
+            captured.update(low=low, high=high, confirm=confirm_sec)
+            return 0.0, False  # 放弃点击
+
+        player._wait_before_click = fake_wait
+        self.assertTrue(player.submit("h2e2", True, state["board"], difficulty=0.8, confirm_sec=1.0))
+        self.assertTrue(player.wait_idle(1.0))
+        self.assertAlmostEqual(captured["low"], 0.9 + (2.0 - 0.9) * 0.8, places=6)
+        self.assertAlmostEqual(captured["high"], 1.8 + (3.5 - 1.8) * 0.8, places=6)
+        self.assertAlmostEqual(captured["confirm"], 1.0)
+
+    def test_confirm_sec_extends_wait_before_click(self):
+        state = {"board": make_board()}
+        first_click_at = {}
+
+        def on_click(count, _pos):
+            if count == 1:
+                first_click_at["t"] = time.monotonic()
+            if count == 2:
+                state["board"] = make_board(with_cannon=False)
+
+        clicker = FakeClicker(on_click=on_click)
+        player, _ = self._make_player(state=state, clicker=clicker)
+        player.VERIFY_INTERVAL_SEC = 0.02
+        player.CLICK_DELAY_MIN_SEC = 0.05
+        player.CLICK_DELAY_MAX_SEC = 0.05
+        started = time.monotonic()
+        self.assertTrue(player.submit("h2e2", True, state["board"], confirm_sec=0.25))
+        self.assertTrue(player.wait_idle(2.0))
+        self.assertEqual(len(clicker.clicks), 2)
+        self.assertGreaterEqual(first_click_at["t"] - started, 0.24)
 
 
 if __name__ == "__main__":
