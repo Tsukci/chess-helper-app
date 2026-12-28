@@ -17,7 +17,7 @@ from app.chess.checker import PositionChecker
 from app.chess.history import MoveHistory
 from app.chess.message import Message, MessageType
 from app.chess.message_bus import message_bus
-from app.chess.context import context
+from app.chess.context import context, consume_app_restart_request
 from app.ui.board_display import BoardDisplay
 from app.chess.processor import ChessProcess
 from app.themes.theme_manager import ThemeManager
@@ -552,6 +552,16 @@ class MainWindow(QMainWindow):
 
     def check_queue(self):
         """检查结果队列"""
+        # 引擎在本进程中持续启动失败（子进程秒退）时的自愈：重启整个助手进程
+        try:
+            restart_reason = consume_app_restart_request()
+        except Exception:
+            restart_reason = None
+        if restart_reason:
+            print(f"引擎无法恢复（{restart_reason}），自动重启助手", flush=True)
+            self._auto_restart(restart_reason)
+            return
+
         if not self.ui_message_queue.empty():
             result = self.ui_message_queue.get()
 
@@ -940,8 +950,8 @@ class MainWindow(QMainWindow):
             self._auto_restart_timer.start(max(1000, int(minutes * 60 * 1000)))
             print(f"定时清理重启: {minutes:g} 分钟后自动重启", flush=True)
 
-    def _auto_restart(self):
-        """定时清理重启：拉起一个新进程，再让当前进程正常退出。"""
+    def _auto_restart(self, reason: str = "定时清理"):
+        """拉起一个新进程，再让当前进程正常退出（定时清理 / 引擎不可恢复自愈共用）。"""
         from app.tools.single_instance import release_instance_lock, acquire_instance_lock
         # 单实例锁：新进程启动时也会抢同一把锁，必须先释放；若拉起失败再抢回来
         release_instance_lock()
@@ -953,10 +963,10 @@ class MainWindow(QMainWindow):
             args = [python_exe, "-u", script] + sys.argv[1:]
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             subprocess.Popen(args, cwd=root, creationflags=flags, close_fds=True)
-            print("定时清理重启：已拉起新进程，旧进程退出", flush=True)
+            print(f"自动重启({reason})：已拉起新进程，旧进程退出", flush=True)
         except Exception as e:
             acquire_instance_lock()
-            print(f"定时清理重启失败: {e}", flush=True)
+            print(f"自动重启失败({reason}): {e}", flush=True)
             return
         self.on_exit()
 

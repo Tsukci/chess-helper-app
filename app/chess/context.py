@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional, List
 from datetime import datetime
@@ -546,4 +547,83 @@ def get_context():
     return _context_instance
 
 # 为了向后兼容，保留context变量
-context = get_context() 
+context = get_context()
+
+
+# ---------- 引擎不可恢复时的助手自愈（重启进程） ----------
+#
+# 2026-12-28 实局现象：助手长时间运行（且经历过引擎崩溃 / 非法局面风暴）后，
+# 本进程内再启动 pikafish 子进程会「秒退」（存活约 0.1 s、2–4MB、1 线程、
+# exit code=5、无任何输出）；同一时间独立进程拉起引擎则一切正常，重启助手
+# 后立刻恢复。说明这是长期运行进程内的存量状态问题，只靠单次重试救不回来。
+# 策略：连续多次 start() 失败且本进程曾成功启动过引擎 → 请求界面线程自动重启
+# 整个助手进程（复用 MainWindow._auto_restart），并用冷却时间防止重启风暴。
+
+APP_RESTART_COOLDOWN_SEC = 60.0
+_app_restart_lock = Lock()
+_app_restart_state = {"requested": False, "reason": "", "last_ts": 0.0}
+
+
+def _restart_marker_path() -> str:
+    """记录上次自动重启的时间戳（跨进程冷却，防止新进程立刻再次重启造成循环）。"""
+    try:
+        return utils.app_data_path("last_app_restart.txt")
+    except Exception:
+        return ""
+
+
+def _restart_cooldown_ok(now: float, cooldown: float = APP_RESTART_COOLDOWN_SEC) -> bool:
+    last = float(_app_restart_state.get("last_ts") or 0.0)
+    if last and now - last < cooldown:
+        return False
+    try:
+        path = _restart_marker_path()
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                file_ts = float((fh.read() or "0").strip() or 0)
+            if file_ts and now - file_ts < cooldown:
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def request_app_restart(reason: str, cooldown: float = APP_RESTART_COOLDOWN_SEC) -> bool:
+    """登记一次「重启整个助手进程」的请求（线程安全）。返回是否被接受。"""
+    now = time.time()
+    with _app_restart_lock:
+        if _app_restart_state["requested"]:
+            return True
+        if not _restart_cooldown_ok(now, cooldown):
+            return False
+        _app_restart_state["requested"] = True
+        _app_restart_state["reason"] = reason
+        _app_restart_state["last_ts"] = now
+    try:
+        path = _restart_marker_path()
+        if path:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{now:.0f}")
+    except Exception:
+        pass
+    return True
+
+
+def consume_app_restart_request() -> Optional[str]:
+    """界面线程定时调用：取出重启请求原因并清空；没有请求返回 None。"""
+    with _app_restart_lock:
+        if not _app_restart_state["requested"]:
+            return None
+        reason = _app_restart_state["reason"] or "自动重启"
+        _app_restart_state["requested"] = False
+        _app_restart_state["reason"] = ""
+        return reason
+
+
+def reset_app_restart_state_for_tests() -> None:
+    """测试用：清空请求状态与冷却计时。"""
+    with _app_restart_lock:
+        _app_restart_state["requested"] = False
+        _app_restart_state["reason"] = ""
+        _app_restart_state["last_ts"] = 0.0

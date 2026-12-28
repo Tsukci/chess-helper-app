@@ -25,6 +25,8 @@ MOVETIME_MAX_MS = 60000
 DEFAULT_MOVETIME_MS = 3000
 ENGINE_START_ATTEMPTS = 3
 ENGINE_START_RETRY_DELAY = 0.3
+# 连续多少次 start() 完整失败（每次含 ENGINE_START_ATTEMPTS 次尝试）后请求重启整个助手。
+RESTART_AFTER_START_FAILURES = 2
 
 
 def resolve_go_command(engine_params=None) -> Tuple[str, str]:
@@ -93,6 +95,9 @@ class ChessEngine:
         self._reader_thread: Optional[threading.Thread] = None
         self._stderr_handle = None
         self._eof_event = threading.Event()  # 引擎 stdout 已 EOF（进程退出或正在退出）
+        # 自愈用计数：本进程是否成功启动过引擎 / 连续完整失败次数
+        self._ever_started = False
+        self._consecutive_start_failures = 0
         
     @staticmethod
     def _resolve_engine_path(p: str) -> str:
@@ -263,6 +268,8 @@ class ChessEngine:
             for attempt in range(1, ENGINE_START_ATTEMPTS + 1):
                 try:
                     self._start_once(attempt)
+                    self._ever_started = True
+                    self._consecutive_start_failures = 0
                     if attempt > 1:
                         logger.info(f"引擎启动成功（第 {attempt} 次尝试，前次失败已自动恢复）")
                     else:
@@ -284,6 +291,33 @@ class ChessEngine:
                             f"启动引擎时出错（已尝试 {ENGINE_START_ATTEMPTS} 次）: {e}; "
                             f"stderr 日志: {self._stderr_log_path()}，尾部: {tail or '空'}"
                         )
+            self._consecutive_start_failures += 1
+            self._maybe_request_app_restart()
+            return False
+
+    def _maybe_request_app_restart(self) -> bool:
+        """连续多次完整失败 + 本进程曾成功启动过引擎 → 当前进程状态已坏（子进程秒退），
+        仅靠重试救不回来，请求界面线程自动重启整个助手（重启后实测可恢复）。
+        若引擎文件本身缺失/从未成功启动过，则不请求，避免无意义的重启循环。"""
+        if self._consecutive_start_failures < RESTART_AFTER_START_FAILURES:
+            return False
+        if not self._ever_started or not os.path.exists(self.engine_path):
+            return False
+        try:
+            from app.chess.context import request_app_restart
+            accepted = request_app_restart(
+                f"引擎连续 {self._consecutive_start_failures} 次启动失败"
+            )
+            if accepted:
+                logger.warning(
+                    f"引擎在当前进程中持续无法启动（已连续 {self._consecutive_start_failures} 次），"
+                    "请求自动重启助手进程"
+                )
+            else:
+                logger.warning("引擎持续无法启动，但处于重启冷却期，暂不重复重启")
+            return accepted
+        except Exception as e:
+            logger.debug(f"请求自动重启失败: {e}")
             return False
 
     def _ensure_alive(self) -> bool:
