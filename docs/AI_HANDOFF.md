@@ -428,7 +428,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-28 本地优化提交（**尚未推送到 GitHub**）
 
-- 本地提交：`38fe09c` `feat: startup instrumentation, single-instance lock, runtime config overlay, perf hotpaths, engine budget helpers, tests and CI`（`main` 领先 `origin/main` 1 个提交，工作区干净）。
+- 本地提交：`38fe09c` `feat: startup instrumentation, single-instance lock, runtime config overlay, perf hotpaths, engine budget helpers, tests and CI`；后续修复 `7f0164e` `fix(engine): survive Pikafish crash-loop on illegal move list; restore depth 20 default display`（`main` 领先 `origin/main` 3 个提交，工作区干净）。`38fe09c` 的默认参数在实局中被证明不合适（界面显示毫秒 8000/2000），`7f0164e` 已回退为 `depth 20` 并修复实局中暴露的引擎崩溃循环，详见 §6.2。
 - 内容：`app/main.py`、`app/chess/context.py`、`app/chess/engine.py`、`app/chess/processor.py`、`app/chess/recognizer.py`、`app/chess/screenshot.py`、`app/ui/main_window.py`、`app/tools/utils.py`、`app/json/game_config.json`（引擎默认 movetime 8000）、`requirements-windows.txt`（numpy 2.2.6）、`.gitignore` 注释、新增 `app/tools/single_instance.py`、`tests/`、`.github/workflows/ci.yml`、更新 `docs/AI_HANDOFF.md` / `docs/CONFIG.md` / `README.md`。
 - 验证：`python -m py_compile` 全部通过；`python -m unittest discover -s tests -t . -v` 38 项通过；重定向冒烟启动成功（`[startup] 主窗口已显示: 1997 ms`，无 Traceback，随后按进程名停止）。
 - 推送时仍用 12-26 记录的 SOCKS5 单命令代理方式；推完请把本节改为已推送并补 commit SHA/结果。
