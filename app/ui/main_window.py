@@ -19,6 +19,7 @@ from app.chess.message import Message, MessageType
 from app.chess.message_bus import message_bus
 from app.chess.context import context, consume_app_restart_request, write_restart_request, clear_restart_request
 from app.chess.auto_player import AutoPlayer
+from app.chess.auto_rematch import RematchController
 from app.ui.board_display import BoardDisplay
 from app.themes.theme_manager import ThemeManager
 
@@ -270,6 +271,19 @@ class MainWindow(QMainWindow):
         self.auto_play_btn.setChecked(bool(getattr(context, "auto_play", False)))
         self._refresh_auto_play_btn()
 
+        # 自动续局：结算画面自动点击「再来一局」，无需人工点击即可连续对局
+        # （跟随「自动走子」开关：自动走子开 = 自动走子 + 自动续局）
+        self.rematch = RematchController(
+            enabled_check=lambda: self.is_running and bool(getattr(context, "auto_play", False)),
+            active_check=lambda: self.is_running,
+            window_provider=lambda: self.platform_detector.find_game_window(context.platform),
+            game_titles_provider=self._auto_play_game_titles,
+            notify=self._auto_play_notify,
+        )
+        self._rematch_timer = QTimer(self)
+        self._rematch_timer.timeout.connect(self._rematch_tick)
+        self._rematch_timer.start(1000)
+
         # 启动时执行一次平台检测（延迟执行以确保窗口完全加载），并强制显示结果，未检测到则开启轮询
         QTimer.singleShot(100, lambda: self.check_platform_change(notify_always=True, schedule_next=True))
         # 检测到游戏窗口后自动开始分析，免去每次手动点开始
@@ -407,6 +421,13 @@ class MainWindow(QMainWindow):
     def _auto_play_notify(self, text):
         message_bus.publish(Message(MessageType.STATUS, text))
 
+    def _rematch_tick(self):
+        """每秒检查一次：结算画面时由自动续局决定是否点击「再来一局」。"""
+        try:
+            self.rematch.tick()
+        except Exception as e:
+            print(f"自动续局检查失败: {e}", flush=True)
+
     def on_start(self):
         """开始/停止按钮事件"""
         if not self.is_running:
@@ -428,6 +449,7 @@ class MainWindow(QMainWindow):
         self.is_running = False
         self.start_btn.setText("开始")
         self.auto_player.cancel_pending()  # 停止后不再自动点击
+        self.rematch.reset()  # 停止后不再自动续局
         
         # 清空界面状态
         self.board_display.clear_board()
@@ -511,6 +533,7 @@ class MainWindow(QMainWindow):
                         self.on_stop()
                     return
                 if result.type == MessageType.CHANGE:
+                    self.rematch.note_game_active()
                     self.board_display.update_board(
                         result.kwargs['array'], 
                         step_info=result.kwargs.get('step_info')
@@ -520,6 +543,7 @@ class MainWindow(QMainWindow):
                     self.update_text(result.content, result.type)
                 elif result.type == MessageType.PIECES:
                     # 更新棋子位置
+                    self.rematch.note_game_active()
                     arr = result.kwargs['array']
                     self.board_display.update_pieces(arr)
                     self._latest_board_array = [row[:] for row in arr] if arr else None
@@ -554,6 +578,7 @@ class MainWindow(QMainWindow):
                     # 非棋局画面：清空棋盘并显示提示
                     self.board_display.clear_board()
                     self.update_text(result.content, MessageType.STATUS)
+                    self.rematch.note_settlement()
     
     def close_queue(self):
         """销毁截图线程"""
