@@ -10,7 +10,7 @@
 - **这是什么**：Windows 本机运行的中国象棋辅助工具。用屏幕截图 + OpenCV + ONNX 棋子分类模型识别微信小程序 **JJ象棋**（另有天天象棋 TT 适配）的棋盘，用 **Pikafish** 引擎算着法，在独立的 PySide6 置顶窗口里显示棋盘镜像、推荐走法和箭头。默认只读屏幕；**「自动走子」模式（`auto_play`，默认关闭，仅在用户手动点界面按钮开启时生效）用系统鼠标事件替用户点棋盘落子**（`app/chess/auto_player.py`），不注入游戏进程、不改游戏内存。
 - **仓库**：`D:\Doubao\chess-helper-app`；远端 `https://github.com/Tsukci/chess-helper-app.git`，分支 `main`（另有远端分支 `ui-MatteRetro`，非主线，勿误推）。
 - **运行环境**：Windows 11，物理屏 2520×1680、缩放 175%（Qt 逻辑 1440×960）；Python 3.10.22，虚拟环境 `.venv`（其 `base_prefix` 是共享 conda 环境 `D:\miniconda\envs\myenv`，**不要删除/改动该 conda 环境**）；依赖锁定见 `requirements-windows-lock.txt`。
-- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。**2026-12-28 深夜完成第三轮**（见 §6.4）：清理没用的功能/文件（`retrain` 117 MB → 385 KB，删除死代码、无引用资源、49 个诊断脚本、1062 张旧标注截图）+ 新增「自动走子」模式 + 界面精简为 5 类控件；离线单元测试 **80 项**通过，合成窗口上的真实鼠标点击端到端自测通过。**2026-12-29 00:05–00:16 在用户授权的真实 JJ 对局中实测自动走子并首胜**（黑方、15 着、+2000 铜钱），同时发现并修复「裸 FEN 后引擎只分析锚点/开局」的回归，见 §6.5。**2026-12-29 00:18–00:33 落子节奏随机化**（落子前等待 0.35–1.40 s、起点→落点 0.08–0.30 s，见 §6.6）：免费场 2 胜后试 5000 场 1 局负（残局识别抖动误判致败，金币 5000→0）。**2026-12-29 00:38 起：人类化节奏 + 残局误判防护**（见 §6.7）：引擎思考时间按难度自适应（0.6 s MultiPV 探测分差 × 阶段系数；默认 depth 20 下简单 ~1.6 s、困难 ~5.2 s）、落子前等待加长并按难度伸缩（简单 0.90–1.80 s / 困难 2.00–3.50 s）、提子→落点间隔加长到 0.22–0.62 s；新增「画面稳定闸门 / 强制同步稳定门槛 / 自动走子等待期间持续复核」四层防护；单元测试 **107 项**。
+- **当前状态（2026-12-28 22:30 实测）**：代码可正常启动、识别、出着。2026-12-21 完成窗口自适应、CPU 限流、30 分钟定时重启三项修复并验证；2026-12-25 23:57 启动实例成功（窗口可见、识别线程与引擎线程在跑）；2026-12-26 00:23 该实例在用户取消手动定位后正常关窗退出。**2026-12-28 完成一轮全面优化**（见 §6.1）：启动耗时打点、单实例锁、配置默认/运行时分离、有界帧队列+复用 mss、识别热点提速、引擎默认参数、单元测试 38 项、GitHub Actions CI；冒烟启动 `[startup]` 日志显示进程→窗口约 **2.0 s**（本机当前负载下）。高负载时仍可能明显变慢，以 `[startup]` 日志定位。**2026-12-28 深夜完成第三轮**（见 §6.4）：清理没用的功能/文件（`retrain` 117 MB → 385 KB，删除死代码、无引用资源、49 个诊断脚本、1062 张旧标注截图）+ 新增「自动走子」模式 + 界面精简为 5 类控件；离线单元测试 **80 项**通过，合成窗口上的真实鼠标点击端到端自测通过。**2026-12-29 00:05–00:16 在用户授权的真实 JJ 对局中实测自动走子并首胜**（黑方、15 着、+2000 铜钱），同时发现并修复「裸 FEN 后引擎只分析锚点/开局」的回归，见 §6.5。**2026-12-29 00:18–00:33 落子节奏随机化**（落子前等待 0.35–1.40 s、起点→落点 0.08–0.30 s，见 §6.6）：免费场 2 胜后试 5000 场 1 局负（残局识别抖动误判致败，金币 5000→0）。**2026-12-29 00:38 起：人类化节奏 + 残局误判防护**（见 §6.7）：引擎思考时间按难度自适应（0.6 s MultiPV 探测分差 × 阶段系数；默认 depth 20 下简单 ~1.6 s、困难 ~5.2 s）、落子前等待加长并按难度伸缩（简单 0.90–1.80 s / 困难 2.00–3.50 s）、提子→落点间隔加长到 0.22–0.62 s；新增「画面稳定闸门 / 强制同步稳定门槛 / 自动走子等待期间持续复核」四层防护；**2026-12-29 01:06–01:15 真实 JJ 免费场复测**（见 §6.8）：修复窗口置前、非法风暴重试积压、纳秒时间戳致稳定闸门永远超时、胜利结算屏误判回退四个实局 bug；实测一胜（+2000 铜钱），简单步思考 2.5 s / 落子等待 1.2–1.9 s、困难步 4.1–4.2 s / 2.6–2.8 s，提子→落点 0.26–0.62 s；单元测试 **114 项**。
 - **提交状态（均为本地 commit，未推送 GitHub）**：`38fe09c`→`7f0164e`→`1c0a3b7`（优化/修复/看门狗）→`0f126b5`（清理 + 自动走子 + 精简 UI）→`73426e2`（裸 FEN 回归修复 + auto_player 日志）→`03913ba`（随机落子节奏）已提交；**本轮（人类化节奏 + 误判防护 + 文档）在工作区，待提交**；详见 §11。
 - **最容易踩的坑**：
   1. 坐标有两套：`board_coords` 是 **800×900 归一化画布坐标**；`regions.board` 是**物理屏幕像素**。
@@ -106,7 +106,7 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希（`compute_image_hash`：numpy 输入走 cv2 快速 dHash，PIL 输入走 imagehash）、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
 | `tools/single_instance.py` | 单实例锁：Windows 命名 mutex（进程退出/崩溃自动释放），其它平台临时锁文件；`SingleInstanceLock`、`acquire_instance_lock` / `release_instance_lock`、`show_already_running_message` | `SingleInstanceLock.acquire/release` |
 | `tools/restart_watchdog.py` | 独立看门狗进程（新增）：0.4 s 轮询 `restart_request.txt`；收到请求 → 等旧助手退出（最多 8 s，超时强杀）→ 删请求 → `spawn_new_app`（venv `pythonw`/`python` 交替、最多 4 次、每次观察 1.5 s，输出写 `logs/app_spawn.log`）→ 退出；无请求且助手消失即退出。日志 `%APPDATA%\ChessHelper\logs\watchdog.log` | `run_watchdog`、`spawn_new_app`、`_spawn_once`、`_python_candidates`、`is_process_alive/terminate_process` |
-| `tests/` | 纯逻辑单元测试（unittest，**107 项**，离线约 3 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算/`parse_multipv_scores`/`think_range_ms`（`test_engine_budget.py` 9 项）、配置合并、checker 合法走子、FEN 校验、单实例锁、自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves、**自动走子 26 项**（`test_auto_player.py`：坐标/合法性/点击序列/去重/过期/遮挡/激活/重试/关闭/随机区间/等待期间持续复核与单帧抖动容忍/难度伸缩等待/confirm_sec 延长等待）、**节奏刻度 10 项**（`test_pace.py`：子数、阶段系数、分差→难度、开局封顶、中局难易对比、思考时间伸缩与钳制）、**处理器稳定闸门与自适应思考 9 项**（`test_processor.py`：无帧放行、连续帧+时长门槛、异局面不确认、画面变化重置计数、难度→思考时间、强制同步 `confirm_sec`、探测失败回退） | `python -m unittest discover -s tests -t . -v` |
+| `tests/` | 纯逻辑单元测试（unittest，**114 项**，离线约 3 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算/`parse_multipv_scores`/`think_range_ms`（`test_engine_budget.py` 9 项）、配置合并、checker 合法走子/结算锁存退出（`test_checker.py`）、FEN 校验、单实例锁、自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves、**自动走子 26 项**（`test_auto_player.py`：坐标/合法性/点击序列/去重/过期/遮挡/激活/重试/关闭/随机区间/等待期间持续复核与单帧抖动容忍/难度伸缩等待/confirm_sec 延长等待）、**节奏刻度 10 项**（`test_pace.py`：子数、阶段系数、分差→难度、开局封顶、中局难易对比、思考时间伸缩与钳制）、**处理器稳定闸门/重试节流/自适应思考/风暴转结算 15 项**（`test_processor.py`：无帧放行、连续帧+时长门槛、异局面不确认、画面变化重置计数、纳秒时间戳归一化、难度→思考时间、强制同步 `confirm_sec`、探测失败回退、重试节流 2 项、持续非法→结算 1 项） | `python -m unittest discover -s tests -t . -v` |
 | `.github/workflows/ci.yml` | GitHub Actions：Windows runner 上 py_compile + 单元测试（仅装测试所需轻量依赖） | — |
 | `tools/log_config.py` | 日志器封装（`log_viewer.py` 无引用，2026-12-28 删除） | — |
 | `themes/` | `dark.qss` / `light.qss` / `theme_manager.py`（`toggle_theme()` 已删；界面无换肤入口，改主题只能改配置 `theme`） | — |
@@ -432,7 +432,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - **5000 场 1 局（负，金币 5000→0，报名费 5000）**：00:30 开局，前 35 着左右正常（复盘曲线中局红优 +51）。00:31:45–00:31:52 最后 7 秒识别连续报「检测到多步变化 / 棋子N数量增加 / 非法移动：只有一个格子变化」并两次「强制同步」；00:31:45 的 FEN 把黑马误认在 d5（实际 g7），00:31:47 的 FEN 才恢复（黑马 g7、红兵 e5）。引擎给出 `b9a7`，助手 00:31:50 点击执行；对手随即 `f9f0` 车沉底配合 g7 马将死（结算界面标「列马车」），00:31:52 引擎在 `.../1RBAKrB2` 返回空招 `''`，00:31:56 进入结算「负」。**结论：不是超时（当时双方均剩 5 分多钟），不是随机延迟导致；是残局阶段识别抖动/错误 FEN 喂给引擎 + 强制同步后仍沿用旧局面推荐，导致误判致败**（待修，见 §10）。
 - 失局截图：`D://WorkBuddyData//docs//chess-5000-loss-20261229.png`。
 
-### 6.7 2026-12-29 00:38 起：人类化节奏（思考随难度变化、随机时间加长）+ 残局误判四层防护（工作区待提交）
+### 6.7 2026-12-29 00:38 起：人类化节奏（思考随难度变化、随机时间加长）+ 残局误判四层防护（已提交 `7625dea`）
 
 **需求（用户原话）**：「你继续刚才的任务，还有你思考的时间都太短了，要模拟人下棋，简单的步子时间短难的步子长，还有这两个随机时间都要长」。
 
@@ -453,9 +453,33 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 3. **强制同步要求局面稳定够久**：修复了「`_last_illegal_array` / `_illegal_storm_start` 放在每帧新建的 `ChessProcess` 实例上、实际永远不生效」的问题（改存模块级 `_ILLEGAL_STATE`，有效状态经 `reset_illegal_storm()` 清空）；同一候选局面须连续稳定 `FORCE_SYNC_STABLE_SEC=1.0 s` 才允许强制同步（一直跳变时阈值 6 帧、>12 帧兜底，不永久卡死）；强制同步触发的分析带 `forced_sync=True` → 推荐 `confirm_sec=1.0`。
 4. **自动走子等待期间持续复核**：`board_provider` 改用原始识别画面（`get_stable_board_state()`，哪怕 checker 仍卡在旧/错局面也能看出画面已恢复）；等待期间每 0.1 s 采样，与推荐局面不一致且持续 0.35 s 即放弃（单帧抖动不会误放弃）；`confirm_sec` 要求一致持续到该时长才点击。
 
-**未解决/边界**：① 若某格识别被缓存锁成错误棋子并稳定存在数秒，上述稳定性检查无法分辨（需要识别层二次全量复核，后续待做）；② 探测+正式分析共两次引擎搜索，每步多约 0.6 s；③ 节奏参数未在真实对局验证，需实测后调区间。
+**未解决/边界**：① 若某格识别被缓存锁成错误棋子并稳定存在数秒，上述稳定性检查无法分辨（需要识别层二次全量复核，后续待做）；② 探测+正式分析共两次引擎搜索，每步多约 0.6 s；③ 节奏参数已在 2026-12-29 01:06 起实局验证（见 §6.8）。
 
 **验证**：`py_compile` 通过；`unittest` **107 项 OK**（+25：`test_pace.py` 10、`test_auto_player.py` +5、`test_processor.py` +7、`test_engine_budget.py` +3）；真实 Pikafish 探测/出招脚本通过；离屏 UI 冒烟通过（tooltip、按钮切「自动走子：开」、配置写 `auto_play: true`、`_auto_play_latest_board` 返回稳定画面）。
+
+---
+
+### 6.8 2026-12-29 01:06–01:15：真实 JJ 免费场复测（一胜）与实局 bug 修复（提交 `fdf2670`、`388f774`）
+
+**复测条件**：用户授权继续在微信小程序 JJ 象棋「自由桌-免费场」实局验证；`pynput` 点 免费场/再来一局，助手由工具后台启动（日志 `_live3/help_run*.log`），每 2 s 截 JJ 窗口观察。金币 0 → 赢一局 +2000。期间「设置」窗口只占左侧、不遮 JJ（x 1695–2443）。
+
+**对局 1（第 1 个测试实例，旧代码，负）**：开局（黑方）首着 `h7e7` 推荐后「自动走子跳过：棋盘被遮挡或游戏窗口无法置于前台」→ 未落子超时负。复盘发现：
+- `WindowsInputAPI.activate_window` 第三级（AttachThreadInput 借前台线程队列）引用未导入的 `ctypes`，`NameError` 被吞，置前永远失败且无日志 → 重写 `activate_window`（① 直接 `SetForegroundWindow` → ② `_alt_tap()` 轻敲 Alt 后重试 → ③ `AttachThreadInput+BringWindowToTop+SetForegroundWindow`，最后用 `GetForegroundWindow()==hwnd` 验证）；`__init__` 补 `GetForegroundWindow.argtypes=[]`、`keybd_event.argtypes` 等；新增 `_block_reason(points)` 返回具体遮挡窗口标题，`_ensure_target_visible` 记「窗口校验未通过（原因），尝试把游戏窗口提到前台」/「已把游戏窗口提到前台」/ 失败 WARNING。
+- 非法将帅风暴：连续帧每帧都 `request_retry_capture` → 重试线程 0.6 s/次 + `retry_queue` 无界积压、补拍旧帧回灌 → 日志刷屏。修复：`processor.request_retry_capture(reason)` 模块级节流 `RETRY_PUBLISH_GAP_SEC=1.5`；`screenshot._on_retry_capture` 合并队列中已有请求；`_handle_illegal_board` 日志节流 `ILLEGAL_LOG_GAP_SEC=1.0`（首 2 帧与之后每秒一次完整 WARNING，其余一行 DEBUG「非法状态(节流)」）。
+
+**对局 2（新实例，黑方，胜 +2000）**：`help_run2.log`。关键日志：
+- `自动走子: g6g5 难度 0.25 随机等待 1.29s 后落子` / `起点→落点随机间隔 0.62s` / `已点击执行（第 1 次尝试）`——窗口激活/点击链路正常；
+- 开局 0.23–0.25 → 思考 2.5 s、等待 1.2–1.9 s；中局 0.56–0.70 → 思考 3.7–4.2 s、等待 1.6–2.8 s（`节奏: 难度 0.70 → 思考 4.2s (probe lines=3, gap=1)`）；
+- 走子：g6g5 h9g7 c6c5 b9c7 g7f5 … e6f4（13:09 附近引擎有一次 `exit code=1` 崩溃，`_ensure_alive` 自动重启后继续出着，未致败）；01:10:13 我方取胜。
+- 仍暴露的 bug：① 每步都 `局面稳定确认超时（3 帧 / 0.42s）`；② 胜利结算屏（终局棋盘缩小重绘 + 金色高亮）识别出缺将数组 → 空盘帧进入结算后，下一帧 `piece_count>=6` 又「棋子恢复，退出结算状态」→ 触发 `handle_locating_board_tasks()` 在结算屏误标定 `region=(1792,367,561,854)` → 非法将帅风暴无限循环（连续丢帧 200+，每 6 s 清缓存自救也无效）。
+
+**修复（提交 `388f774`）**：
+- **纳秒时间戳归一化**：连续截图/重试截图 `capture_time = time.time_ns()`，而 `update_stability` 与 `get_stable_board_state` 用 `time.time()` 秒 → `seconds` 为巨大负数，稳定闸门必超时（`fresh` 反而恒 True）。`update_stability` 现在 `if now > 1e12: now /= 1e9`。同一 bug 还存在于 `discard_before_timestamp = time.time()`（秒）与 `capture_time < context.discard_before_timestamp`（纳秒）比较 → 「丢弃过期帧」从未生效，三处改为 `time.time_ns()`。实局验证：修复后新实例全程无「稳定确认超时」WARNING。
+- **结算锁存退出条件**（`checker.check_settlement`）：`in_settlement_screen` 时仅当 `piece_count>=6 且 king_count==1 且 general_count==1` 才退出（原只判 `piece_count>=6`）；胜利结算屏终局棋盘缺将 → 保持结算，不再误退出、不再触发 re-locate 误标定。
+- **持久非法局面兜底**：`_handle_illegal_board` 中非法局面（`is_illegal_board`）连续持续 `ILLEGAL_BOARD_SETTLEMENT_SEC=3.0` s → 判定为结算/非对局画面：`checker.in_settlement_screen=True`、`consecutive_drops=0`、`reset_illegal_storm()`、`reset_stability()`、发布 `MOVE_TEXT("")` + `NON_GAME_SCREEN`，停止分析/重试直到将帅齐全的合法棋局出现（替换原「每 6 s 清缓存自救」）。
+- 测试：`tests/test_checker.py::TestSettlementExit` 3 项（空盘进结算、胜利屏缺将保持结算、合法开局退出结算）；`tests/test_processor.py` 新增 2 项（`test_nanosecond_capture_timestamps_are_normalized`、`TestIllegalStormBecomesSettlement`）；`TestRetryThrottle` 2 项（`fdf2670`）。共 **114 项 OK**。
+
+**修复后实局验证（`help_run3.log`，当前实例）**：启动时停在胜利结算屏 → 3 s 后 `非法局面持续超过3秒…判定为结算/非对局画面`，之后安静「保持结算画面状态」（无风暴、无重试）；点「再来一局」→ 匹配成功（本局为红方）→ `棋子恢复且将帅齐全，退出结算状态` → `Side Detection: … I am RED` → 首着 `h2e2 难度 0.25 随机等待 1.44s` / 间隔 0.39s → 连续 h0g2、b0c2、i0h0、c3c4、h0h6、a0a1、a1f1、g2f4、f4d5… 全部第 1 次尝试点击成功；点击/动画过渡偶发 1–2 帧「多步变化/棋子位置不合法」，下一帧即恢复，无持续非法状态；全程无稳定超时告警。
 
 ---
 
@@ -545,7 +569,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **107 项**，含自动走子 26 项、节奏刻度 10 项、处理器稳定闸门 9 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **114 项**，含自动走子 26 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 15 项、checker 结算退出 3 项）；FEN 校验、配置合并等也覆盖。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -559,6 +583,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - [x] 清理没用的内容（2026-12-28 深夜，§6.4）：调试残留、死代码、无引用资源、重训中间文件、从没用过的按钮/菜单。
 - [ ] 可选：把 `auto_play` 加进 `docs/CONFIG.md` 示例截图/说明之外的用户手册（目前 CONFIG 已有字段说明）；评估是否需要在自动走子时同时禁用「手动」复盘箭头。
 - [x] **残局识别抖动误判防护（第一版，§6.7）**：投票 3 帧、引擎分析前稳定闸门（普通 3 帧/0.42 s，强制同步 5 帧/1.0 s）、强制同步稳定门槛 1.0 s（并修复跨帧状态失效）、自动走子等待期间持续复核原始识别画面 + `confirm_sec`。
+- [x] **实局复测与生命周期修复（§6.8，`fdf2670`、`388f774`）**：窗口置前三级兜底 + `_block_reason` 日志；重试截图/非法日志节流；纳秒时间戳归一化（稳定闸门不再永远超时、过期帧过滤生效）；结算锁存退出要求将帅齐全；非法局面持续 >3 s 转结算锁存。免费场实测一胜。
+- [ ] **继续实局验证（用户要求「测试顺了换成 5000 场」）**：多打几局观察：① 结束画面能否稳定进入结算锁存、下一局能否自动退出并重定位；② 引擎偶发 `exit code=1` 崩溃（01:09 对局 2 一次，自动重启恢复）是否复现、是否由某类非法 FEN 触发；③ 中后盘长时间非法/历史不一致帧的占比，若仍频繁需做识别层二次全量复核；④ 长跑稳定性（自动重启、内存、日志量）。
+- [ ] （可选）`_detect_jj_grid` 在结算/非对局画面不应改写 `regions.board`（目前靠退出结算后才 re-locate 兜底，结算屏期间若误标定一次，下一局可能用错区域直到再次重定位）。
 - [ ] **实局验证新节奏与防护**（需用户授权/自行启动）：在免费场观察思考时间（简单/困难）、落子等待与间隔是否符合预期、开局步时是否够用；若某格被缓存锁成错误棋子持续数秒导致误判，补「识别层二次全量复核」或 FEN 合理性复核。
 
 ---
@@ -601,6 +628,18 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - 删除约 54 个已跟踪文件：`retrain/backup/*`（3 个文本）、`retrain/work/` 49 个诊断脚本/文本、`app/tools/log_viewer.py`、`app/icon-chinachess.icns`、`app/images/pulldown_arrow*.png`；另有 1062 张被忽略的 `retrain/review/*.png`、中间 onnx 与 `__pycache__` 只在磁盘删除。
 - 验证：`py_compile` 通过；`unittest` 78 项 OK；离屏 UI 冒烟通过；合成窗口真实鼠标点击自测 `SELFTEST PASS`。
 - 推送：未执行（用户长期要求不自动 push）；要推时按上面的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
+
+### 2026-12-29 凌晨：自动走子上线 → 节奏随机化 → 人类化节奏 → 实局生命周期修复（本地提交，**未推送**）
+
+- 本地 `main` 领先 `origin/main`（`5e53d78`）13 个提交；均未推送（用户长期要求不自动 push）。相关提交（新→旧）：
+  - `388f774` fix(lifecycle): normalize ns frame timestamps, settle-lock on end screens (win-screen final board), stall->settlement fallback（§6.8）
+  - `fdf2670` fix(auto-play): reliable window activation + retry/log throttling to stop illegal-state storms（§6.8）
+  - `7625dea` feat(pace): human-like adaptive think time, longer randomized delays, board-stability guards for auto-play（§6.7）
+  - `03913ba` feat(auto-play): randomize move delay and pickup-to-drop gap; log both（§6.6）
+  - `73426e2` fix(engine): feed current-position FEN instead of anchor+moves; enable auto_player logs; real-game verification（§6.5）
+  - `0f126b5` feat: auto-play mouse mode, slim UI, prune unused code and assets（§6.4）
+- 验证：`unittest` **114 项 OK**；`py_compile` 通过；真实 JJ 免费场实局验证（见 §6.7、§6.8）。
+- 要推时按 12-26 记录的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
 
 ---
 
