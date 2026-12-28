@@ -157,6 +157,7 @@ class WindowsInputAPI:
             u.ShowWindow.restype = wintypes.BOOL
             u.SetForegroundWindow.argtypes = [wintypes.HWND]
             u.SetForegroundWindow.restype = wintypes.BOOL
+            u.GetForegroundWindow.argtypes = []
             u.GetForegroundWindow.restype = wintypes.HWND
             u.BringWindowToTop.argtypes = [wintypes.HWND]
             u.BringWindowToTop.restype = wintypes.BOOL
@@ -164,6 +165,8 @@ class WindowsInputAPI:
             u.GetWindowThreadProcessId.restype = wintypes.DWORD
             u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
             u.AttachThreadInput.restype = wintypes.BOOL
+            u.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+            u.keybd_event.restype = None
             ctypes.windll.kernel32.GetCurrentThreadId.restype = wintypes.DWORD
             self._enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             u.EnumWindows.argtypes = [self._enum_proc, wintypes.LPARAM]
@@ -223,31 +226,57 @@ class WindowsInputAPI:
         except Exception:
             return ""
 
+    def _alt_tap(self) -> bool:
+        """轻敲一次 Alt：让本进程获得「最近收到输入」的资格，绕过 Windows 前台锁定。"""
+        try:
+            VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
+            self._u.keybd_event(VK_MENU, 0, 0, 0)
+            self._u.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            return True
+        except Exception:
+            return False
+
     def activate_window(self, hwnd) -> bool:
-        """把游戏窗口提到前台（最小化先还原）；返回是否成功设置前台。"""
+        """把游戏窗口提到前台（最小化先还原）；返回是否成功设置前台。
+
+        依次尝试：直接 SetForegroundWindow → 轻敲 Alt 后再试 → 借用前台线程输入队列。
+        （旧实现在第三级里引用了未导入的 ``ctypes``，NameError 被吞掉后直接返回 False，
+        导致前台被别的窗口占用时永远无法把游戏窗口置前。）
+        """
         if not self.available or not hwnd:
             return False
         try:
-            if self._u.IsIconic(hwnd):
-                self._u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            hwnd = int(hwnd)
+            u = self._u
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)  # SW_RESTORE
             else:
-                self._u.ShowWindow(hwnd, 5)  # SW_SHOW
-            self._u.SetForegroundWindow(hwnd)
-            if int(self._u.GetForegroundWindow() or 0) == int(hwnd):
+                u.ShowWindow(hwnd, 5)  # SW_SHOW
+            u.SetForegroundWindow(hwnd)
+            if int(u.GetForegroundWindow() or 0) == hwnd:
+                return True
+            self._alt_tap()
+            time.sleep(0.03)
+            u.SetForegroundWindow(hwnd)
+            if int(u.GetForegroundWindow() or 0) == hwnd:
                 return True
             # 前台锁定时（用户刚点过助手窗口等）借前台线程输入队列再试一次
-            fg = int(self._u.GetForegroundWindow() or 0)
+            fg = int(u.GetForegroundWindow() or 0)
             if fg:
-                fg_tid = self._u.GetWindowThreadProcessId(fg, None)
-                cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
-                self._u.AttachThreadInput(cur_tid, fg_tid, True)
                 try:
-                    self._u.BringWindowToTop(hwnd)
-                    self._u.SetForegroundWindow(hwnd)
-                finally:
-                    self._u.AttachThreadInput(cur_tid, fg_tid, False)
-            return int(self._u.GetForegroundWindow() or 0) == int(hwnd)
-        except Exception:
+                    fg_tid = u.GetWindowThreadProcessId(fg, None)
+                    cur_tid = self._ctypes.windll.kernel32.GetCurrentThreadId()
+                    u.AttachThreadInput(cur_tid, fg_tid, True)
+                    try:
+                        u.BringWindowToTop(hwnd)
+                        u.SetForegroundWindow(hwnd)
+                    finally:
+                        u.AttachThreadInput(cur_tid, fg_tid, False)
+                except Exception as e:
+                    logger.debug(f"activate_window: AttachThreadInput 重试失败: {e}")
+            return int(u.GetForegroundWindow() or 0) == hwnd
+        except Exception as e:
+            logger.debug(f"activate_window 失败: {e}")
             return False
 
 
@@ -567,6 +596,30 @@ class AutoPlayer:
                 return None
         return self._clicker
 
+    def _block_reason(self, points):
+        """当前挡住自动点击的原因；None 表示校验通过（前台是游戏窗口且两点击点都在其上）。"""
+        api = self._api
+        titles = self._game_titles()
+        if api is None or not getattr(api, "available", False) or not titles:
+            return None
+        wanted = {t.strip().lower() for t in titles}
+        fg_getter = getattr(api, "foreground_title", None)
+        if callable(fg_getter):
+            try:
+                fg = str(fg_getter()).strip()
+            except Exception:
+                fg = "?"
+            if fg.lower() not in wanted:
+                return f"前台窗口为 {fg!r}"
+        for x, y in points:
+            try:
+                title = str(api.window_title_at(int(x), int(y))).strip()
+            except Exception:
+                title = "?"
+            if title.lower() not in wanted:
+                return f"点位({int(x)},{int(y)})最上层窗口为 {title!r}"
+        return None
+
     def _ensure_target_visible(self, points) -> bool:
         """两个点击点都必须落在游戏窗口上；被遮挡时尝试把游戏窗口提到前台。"""
         api = self._api
@@ -575,37 +628,27 @@ class AutoPlayer:
         titles = self._game_titles()
         if not titles:
             return True
-        wanted = {t.strip().lower() for t in titles}
-
-        def blocked() -> bool:
-            # 1) 游戏窗口必须在前台：否则第一次点击可能只起到激活窗口的作用
-            fg_getter = getattr(api, "foreground_title", None)
-            if callable(fg_getter):
-                try:
-                    if str(fg_getter()).strip().lower() not in wanted:
-                        return True
-                except Exception:
-                    return True
-            # 2) 两个点击点最上层窗口必须都是游戏窗口（不能被助手窗口等挡住）
-            for x, y in points:
-                try:
-                    title = str(api.window_title_at(int(x), int(y))).strip().lower()
-                except Exception:
-                    return True
-                if title not in wanted:
-                    return True
-            return False
-
-        if not blocked():
+        reason = self._block_reason(points)
+        if reason is None:
             return True
+        logger.info(f"自动走子: 窗口校验未通过（{reason}），尝试把游戏窗口提到前台")
         try:
             for hwnd in api.find_windows(titles):
                 if api.activate_window(hwnd):
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"自动走子: 激活游戏窗口异常: {e}")
         self._sleep(self.ACTIVATE_WAIT_SEC)
-        return not blocked()
+        reason = self._block_reason(points)
+        if reason is None:
+            logger.info("自动走子: 已把游戏窗口提到前台")
+            return True
+        try:
+            fg_after = api.foreground_title()
+        except Exception:
+            fg_after = "?"
+        logger.warning(f"自动走子: 仍无法把游戏窗口置前（{reason}，置前后前台={fg_after!r}）")
+        return False
 
     def _handle_job(self, job: dict):
         move = job["move"]

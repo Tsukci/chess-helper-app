@@ -279,10 +279,13 @@ class ChessCaptureManager:
             message: 重试截图消息
         """
         if message.type == MessageType.RETRY_CAPTURE:
-            # 将重试任务放入队列
+            # 将重试任务放入队列；队列里已有待处理请求时合并（连续截图模式下重复补拍只会造成积压）
             if hasattr(self, 'retry_queue'):
-                # print("Debug - 收到重试截图请求，安排重新截图")
-                self.retry_queue.put(message)
+                try:
+                    if self.retry_queue.empty():
+                        self.retry_queue.put(message)
+                except Exception:
+                    pass
             else:
                 print("警告：重试队列不存在，无法处理重试截图")
                 

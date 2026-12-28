@@ -159,6 +159,38 @@ class TestStabilityGate(unittest.TestCase):
         self.assertEqual(st["board"], other)
 
 
+class TestRetryThrottle(unittest.TestCase):
+    """非法帧风暴时 RETRY_CAPTURE 必须节流，否则重试线程积压会形成死循环。"""
+
+    def setUp(self):
+        processor_mod._RETRY_STATE["last"] = 0.0
+        self.addCleanup(lambda: processor_mod._RETRY_STATE.__setitem__("last", 0.0))
+
+    def test_repeated_requests_are_throttled(self):
+        published = []
+        orig = message_bus.publish
+        message_bus.publish = lambda msg: published.append(msg)
+        self.addCleanup(lambda: setattr(message_bus, "publish", orig))
+
+        self.assertTrue(processor_mod.request_retry_capture("非法将帅数量"))
+        self.assertFalse(processor_mod.request_retry_capture("非法将帅数量"))
+        self.assertFalse(processor_mod.request_retry_capture("非法将帅数量"))
+        retry = [m for m in published if m.type == MessageType.RETRY_CAPTURE]
+        self.assertEqual(len(retry), 1)
+
+    def test_request_allowed_again_after_gap(self):
+        published = []
+        orig = message_bus.publish
+        message_bus.publish = lambda msg: published.append(msg)
+        self.addCleanup(lambda: setattr(message_bus, "publish", orig))
+
+        processor_mod.RETRY_PUBLISH_GAP_SEC = 0.0
+        self.addCleanup(lambda: setattr(processor_mod, "RETRY_PUBLISH_GAP_SEC", 1.5))
+        self.assertTrue(processor_mod.request_retry_capture("a"))
+        self.assertTrue(processor_mod.request_retry_capture("b"))
+        self.assertEqual(len(published), 2)
+
+
 class _ProbeEngine:
     """带难度探测的假引擎：记录 get_bestmove 的 movetime_ms 并返回合法着法。"""
 

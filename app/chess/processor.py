@@ -141,7 +141,24 @@ def wait_for_board_stable(snapshot, *, min_frames: int = STABLE_MIN_FRAMES,
 
 # ---- 非法局面风暴雨计数（跨帧共享；ChessProcess 每帧新建实例，不能放实例属性） ----
 _ILLEGAL_LOCK = threading.Lock()
-_ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0}
+_ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0, "last_log": 0.0}
+
+# 连续截图模式（5.5 fps）下每帧都请求「重试截图」会让重试线程(0.6s/次)积压并反过来
+# 灌入更多帧，形成非法帧 → 重试 → 非法帧 的风暴死循环。这里把重试请求节流到低频。
+RETRY_PUBLISH_GAP_SEC = 1.5
+_RETRY_STATE = {"last": 0.0}
+ILLEGAL_LOG_GAP_SEC = 1.0
+
+
+def request_retry_capture(reason: str) -> bool:
+    """节流地发布 RETRY_CAPTURE（间隔内重复请求直接丢弃），返回是否真的发布。"""
+    now = time.monotonic()
+    with _ILLEGAL_LOCK:
+        if now - _RETRY_STATE["last"] < RETRY_PUBLISH_GAP_SEC:
+            return False
+        _RETRY_STATE["last"] = now
+    message_bus.publish(Message(MessageType.RETRY_CAPTURE, reason))
+    return True
 
 
 def reset_illegal_storm():
@@ -314,7 +331,7 @@ class ChessProcess:
                  self.recognizer.last_marker_coords = []
                  # 只要有任何不可忽略的错误，就丢弃帧
                  self.context.discard_before_timestamp = time.time()  # 过滤旧帧
-                 message_bus.publish(Message(MessageType.RETRY_CAPTURE, f"画面异常: {len(fatal_errors)}处错误"))
+                 request_retry_capture(f"画面异常: {len(fatal_errors)}处错误")
                  return None, [], None, False
 
         return board_array, marker_coords, grid_hashes, is_massive_change
@@ -418,19 +435,26 @@ class ChessProcess:
         status = state.board_status
         if status is not None:
             message = status.message
-            logger.warning(f"转入非法状态处理，原因: {message}")
-            if status.is_illegal_board and state.board_array:
-                logger.debug("非法局面数组: " + " / ".join(
-                    "".join(c if c != '-' else '.' for c in row) for row in state.board_array
-                ) + f" | is_red={self.checker.is_red}")
-            
             # --- 强制同步逻辑 ---
             # 只要是连续非法，无论原因是什么，都进行计数
             self.checker.consecutive_drops += 1
             drops = self.checker.consecutive_drops
-            logger.debug(f"连续丢帧计数: {drops}")
-
             now = time.time()
+            # 日志节流：连续非法风暴（如结算/结果画面）时每帧打 4~5 行会淹没日志并拖慢处理，
+            # 首 2 帧和之后每 ILLEGAL_LOG_GAP_SEC 秒才完整输出一次，其余降为一行 DEBUG。
+            with _ILLEGAL_LOCK:
+                verbose = drops <= 2 or (now - _ILLEGAL_STATE.get("last_log", 0.0) >= ILLEGAL_LOG_GAP_SEC)
+                if verbose:
+                    _ILLEGAL_STATE["last_log"] = now
+            if verbose:
+                logger.warning(f"转入非法状态处理，原因: {message}（连续丢帧 {drops}）")
+                if status.is_illegal_board and state.board_array:
+                    logger.debug("非法局面数组: " + " / ".join(
+                        "".join(c if c != '-' else '.' for c in row) for row in state.board_array
+                    ) + f" | is_red={self.checker.is_red}")
+            else:
+                logger.debug(f"非法状态(节流): {message}（连续丢帧 {drops}）")
+
             arr = state.board_array
             with _ILLEGAL_LOCK:
                 prev = _ILLEGAL_STATE["prev"]
@@ -471,7 +495,7 @@ class ChessProcess:
                             _ILLEGAL_STATE["storm_start"] = now
                     logger.debug(f"拒绝强制同步(非法局面)，继续重试。: {message}")
                     self.context.discard_before_timestamp = time.time()
-                    message_bus.publish(Message(MessageType.RETRY_CAPTURE, message))
+                    request_retry_capture(message)
                     return BoardAnalysisState()
                 
                 # 非法移动可以强制同步
@@ -526,10 +550,8 @@ class ChessProcess:
             
             # --- 非强制同步的非法局面处理 ---
             self.context.discard_before_timestamp = time.time()  # 过滤旧帧
-            message_bus.publish(Message(MessageType.RETRY_CAPTURE, message))
-            logger.debug(f"非法局面: {message}")
-        
-        return BoardAnalysisState()
+            request_retry_capture(message)
+            return BoardAnalysisState()
 
 
 
