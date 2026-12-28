@@ -15,11 +15,16 @@ logger = get_logger(__name__)
 # depth 模式换算成有界时间预算（毫秒）的参数：
 # Pikafish 同时收到 depth 与 movetime 时会忽略 movetime，而不设上限的深搜在复杂
 # 局面可能超过 35 秒读超时，表现为"引擎未返回有效着法"，因此统一换算成限时搜索。
-DEPTH_MS_PER_UNIT = 400
-DEPTH_MIN_MOVETIME_MS = 3000
-DEPTH_MAX_MOVETIME_MS = 10000
+# 实测 1.5 s 可达 depth 24、3 s 可达 depth 27，默认 depth 20 换算为 3 s，
+# 既足够强又让推荐箭头更快出现（原 400 ms/单位、20 → 8 s 明显偏慢）。
+DEPTH_MS_PER_UNIT = 150
+DEPTH_MIN_MOVETIME_MS = 2000
+DEPTH_MAX_MOVETIME_MS = 8000
 MOVETIME_MIN_MS = 1000
 MOVETIME_MAX_MS = 60000
+DEFAULT_MOVETIME_MS = 3000
+ENGINE_START_ATTEMPTS = 3
+ENGINE_START_RETRY_DELAY = 0.3
 
 
 def resolve_go_command(engine_params=None) -> Tuple[str, str]:
@@ -27,7 +32,7 @@ def resolve_go_command(engine_params=None) -> Tuple[str, str]:
 
     - ``goParam == "movetime"``：直接使用毫秒数（限制在 1–60 秒）；
     - ``goParam == "depth"``（或未知/缺省）：把深度意图换算成有界时间预算
-      ``clamp(depth * 400, 3000, 10000)`` 毫秒，例如 depth=20 → movetime 8000；
+      ``clamp(depth * 150, 2000, 8000)`` 毫秒，例如 depth=20 → movetime 3000；
     - 非法数值回退到安全默认值，绝不把坏字符串发给引擎。
     """
     params = engine_params or {}
@@ -39,20 +44,20 @@ def resolve_go_command(engine_params=None) -> Tuple[str, str]:
         try:
             depth = int(params.get('depth', 20) or 20)
         except (TypeError, ValueError):
-            return 'movetime', '5000'
+            return 'movetime', str(DEFAULT_MOVETIME_MS)
         budget = max(DEPTH_MIN_MOVETIME_MS, min(DEPTH_MAX_MOVETIME_MS, depth * DEPTH_MS_PER_UNIT))
         return 'movetime', str(budget)
 
     try:
-        ms = int(params.get('movetime', 8000) or 8000)
+        ms = int(params.get('movetime', DEFAULT_MOVETIME_MS) or DEFAULT_MOVETIME_MS)
     except (TypeError, ValueError):
-        ms = 8000
+        ms = DEFAULT_MOVETIME_MS
     ms = max(MOVETIME_MIN_MS, min(MOVETIME_MAX_MS, ms))
     return 'movetime', str(ms)
 
 
 def describe_engine_budget(engine_params=None) -> str:
-    """给界面用的可读说明，例如 ``depth 20 → 实际计时 8.0 秒（3–10 秒）``。"""
+    """给界面用的可读说明，例如 ``depth 20 → 实际计时 3.0 秒（2–8 秒）``。"""
     params = engine_params or {}
     param, value = resolve_go_command(params)
     try:
@@ -61,7 +66,7 @@ def describe_engine_budget(engine_params=None) -> str:
         seconds = 0.0
     raw_go = params.get('goParam') or 'depth'
     if raw_go == 'depth':
-        return f"depth {params.get('depth', '20')} → 实际计时 {seconds:.1f} 秒（3–10 秒）"
+        return f"depth {params.get('depth', '20')} → 实际计时 {seconds:.1f} 秒（2–8 秒）"
     return f"实际计时 {seconds:.1f} 秒"
 
 
@@ -154,7 +159,9 @@ class ChessEngine:
         """后台线程把引擎 stdout 行写入队列，读端带超时、不忙等、不阻塞。"""
         q: "queue.Queue" = queue.Queue()
         self._line_queue = q
-        self._eof_event.clear()
+        # 每次启动独立的 EOF 事件：旧进程的读线程退出时只置旧事件，不会误伤新进程
+        eof_event = threading.Event()
+        self._eof_event = eof_event
 
         def _pump():
             try:
@@ -165,12 +172,23 @@ class ChessEngine:
             except Exception:
                 pass
             finally:
-                self._eof_event.set()
+                eof_event.set()
                 q.put(None)  # EOF：引擎进程已退出
 
         t = threading.Thread(target=_pump, name="pikafish-reader", daemon=True)
         t.start()
         self._reader_thread = t
+
+    def _read_stderr_tail(self, max_chars: int = 300) -> str:
+        """读取引擎 stderr 日志尾部，用于启动失败诊断（不抛异常）。"""
+        try:
+            path = self._stderr_log_path()
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    return fh.read()[-max_chars:].strip()
+        except Exception:
+            pass
+        return ""
 
     def _drain_line_queue(self):
         """丢弃队列中上一次搜索残留的输出（例如 stop 触发的 bestmove (none)）。"""
@@ -183,68 +201,90 @@ class ChessEngine:
             except queue.Empty:
                 return
 
+    def _start_once(self, attempt: int = 1) -> None:
+        """单次启动尝试（调用方需持有 self.lock）；失败抛异常，由 start() 重试。"""
+        self._cleanup_process_locked()
+        self.process = None
+        self.is_initialized = False
+
+        # 确保可执行权限
+        try:
+            if os.path.exists(self.engine_path) and not os.access(self.engine_path, os.X_OK):
+                os.chmod(self.engine_path, 0o755)
+        except Exception:
+            pass
+
+        # 引擎 stderr 追加写入文件：既避免管道写满阻塞，也保留历次崩溃现场
+        stderr_target = subprocess.DEVNULL
+        try:
+            self._stderr_handle = open(self._stderr_log_path(), "a", encoding="utf-8", errors="replace")
+            self._stderr_handle.write(
+                f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start attempt {attempt} =====\n"
+            )
+            self._stderr_handle.flush()
+            stderr_target = self._stderr_handle
+        except Exception:
+            self._stderr_handle = None
+
+        popen_kwargs = dict(
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            text=True,
+            bufsize=1,
+        )
+        if sys.platform == "win32":
+            # 不分配控制台窗口：pythonw/无控制台启动时也能运行，且不会被误关
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        self.process = subprocess.Popen(self.engine_path, **popen_kwargs)
+        logger.debug(f"引擎进程已拉起 pid={self.process.pid} path={self.engine_path}")
+        self._start_reader(self.process)
+        self._initialize_engine()
+
+        if self.process is None or self.process.poll() is not None:
+            code = self.process.returncode if self.process is not None else None
+            raise RuntimeError(f"引擎启动后立即退出 (exit code={code})")
+
+        self.is_initialized = True
+
     def start(self) -> bool:
-        """启动引擎"""
+        """启动引擎；对偶发启动失败（如 exit code=5）在内部重试，不把失败甩给下一帧。"""
         with self.lock:
-            try:
-                if self.process is not None and self.process.poll() is None:
-                    print("引擎已经在运行")
-                    return True
-
-                # 清理上一次遗留的进程/句柄
-                self._cleanup_process_locked()
-                self.process = None
-                self.is_initialized = False
-
-                # 检查引擎文件是否存在
-                if not os.path.exists(self.engine_path):
-                    logger.error(f"引擎文件不存在: {self.engine_path}")
-                    return False
-
-                # 确保可执行权限
-                try:
-                    if os.path.exists(self.engine_path) and not os.access(self.engine_path, os.X_OK):
-                        os.chmod(self.engine_path, 0o755)
-                except Exception:
-                    pass
-
-                # 引擎 stderr 写入文件：既避免管道写满阻塞，也保留崩溃现场
-                stderr_target = subprocess.DEVNULL
-                try:
-                    self._stderr_handle = open(self._stderr_log_path(), "w", encoding="utf-8", errors="replace")
-                    stderr_target = self._stderr_handle
-                except Exception:
-                    self._stderr_handle = None
-
-                popen_kwargs = dict(
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=stderr_target,
-                    text=True,
-                    bufsize=1,
-                )
-                if sys.platform == "win32":
-                    # 不分配控制台窗口：pythonw/无控制台启动时也能运行，且不会被误关
-                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
-                self.process = subprocess.Popen(self.engine_path, **popen_kwargs)
-                self._start_reader(self.process)
-                self._initialize_engine()
-
-                if self.process is None or self.process.poll() is not None:
-                    code = self.process.returncode if self.process is not None else None
-                    raise RuntimeError(f"引擎启动后立即退出 (exit code={code})")
-
-                self.is_initialized = True
-                logger.info("引擎启动成功")
+            if self.process is not None and self.process.poll() is None:
+                print("引擎已经在运行")
                 return True
 
-            except Exception as e:
-                logger.error(f"启动引擎时出错：{e}")
-                self._cleanup_process_locked()
-                self.process = None
-                self.is_initialized = False
+            # 检查引擎文件是否存在
+            if not os.path.exists(self.engine_path):
+                logger.error(f"引擎文件不存在: {self.engine_path}")
                 return False
+
+            for attempt in range(1, ENGINE_START_ATTEMPTS + 1):
+                try:
+                    self._start_once(attempt)
+                    if attempt > 1:
+                        logger.info(f"引擎启动成功（第 {attempt} 次尝试，前次失败已自动恢复）")
+                    else:
+                        logger.info("引擎启动成功")
+                    return True
+                except Exception as e:
+                    tail = self._read_stderr_tail()
+                    self._cleanup_process_locked()
+                    self.process = None
+                    self.is_initialized = False
+                    if attempt < ENGINE_START_ATTEMPTS:
+                        logger.warning(
+                            f"引擎启动失败（第 {attempt}/{ENGINE_START_ATTEMPTS} 次尝试）: {e}; "
+                            f"stderr 尾部: {tail or '空'}；{ENGINE_START_RETRY_DELAY}s 后重试"
+                        )
+                        time.sleep(ENGINE_START_RETRY_DELAY)
+                    else:
+                        logger.error(
+                            f"启动引擎时出错（已尝试 {ENGINE_START_ATTEMPTS} 次）: {e}; "
+                            f"stderr 日志: {self._stderr_log_path()}，尾部: {tail or '空'}"
+                        )
+            return False
 
     def _ensure_alive(self) -> bool:
         """引擎进程意外退出时自动重启，避免后续分析全部空等超时"""
@@ -262,17 +302,27 @@ class ChessEngine:
 
     def _initialize_engine(self):
         """初始化引擎设置"""
-        self._send_command('uci')
+        if not self._send_command('uci'):
+            time.sleep(0.15)
+            code = self.process.poll() if self.process is not None else None
+            raise RuntimeError(f"无法向引擎写入 uci（exit code={code}）")
         lines = self._wait_for_response('uciok', timeout=3)
         if not any('uciok' in ln for ln in lines):
-            raise RuntimeError(f"引擎未响应 uci（最后一次输出: {lines[-3:] if lines else '无输出'}）")
+            # 给进程一点点时间让退出码落定，便于日志看到真实原因
+            time.sleep(0.15)
+            code = self.process.poll() if self.process is not None else None
+            raise RuntimeError(
+                f"引擎未响应 uci（exit code={code}，最后一次输出: {lines[-3:] if lines else '无输出'}）"
+            )
 
         self._send_command(f'setoption name Threads value {self.threads}')
         self._send_command(f'setoption name Hash value {self.hash_size}')
         time.sleep(0.2)
 
         self._send_command('isready')
-        self._wait_for_response('readyok', timeout=5)
+        lines = self._wait_for_response('readyok', timeout=5)
+        if not any('readyok' in ln for ln in lines):
+            raise RuntimeError(f"引擎未响应 isready（最后一次输出: {lines[-3:] if lines else '无输出'}）")
 
     def quit(self):
         """停止引擎"""
@@ -304,17 +354,18 @@ class ChessEngine:
             if stopped:
                 logger.info("引擎已停止")
     
-    def _send_command(self, command: str):
-        """发送命令到引擎"""
+    def _send_command(self, command: str) -> bool:
+        """发送命令到引擎；返回是否成功写入（失败时不抛异常）。"""
         if not self.process:
-            raise RuntimeError("引擎未启动")
-        # print(f"[ENGINE CMD] {command}")  # 调试用，打印实际发给引擎的命令
+            return False
         try:
             self.process.stdin.write(f'{command}\n')
             self.process.stdin.flush()
-        except (BrokenPipeError, OSError):
-            # 如果进程已经退出，忽略错误
-            pass
+            return True
+        except (BrokenPipeError, OSError, ValueError) as e:
+            # 如果进程已经退出，无法写入（记 debug 便于排查启动即退）
+            logger.debug(f"发送命令失败（引擎可能已退出）: {command!r} -> {e}")
+            return False
 
     def stop_analysis(self):
         """发送停止分析命令(用于超时强制停止)"""
@@ -379,8 +430,11 @@ class ChessEngine:
         self._send_command(f"go {param} {value}")
         return self._read_output_with_timeout(35)
 
-    def get_bestmove(self, fen: str, side: bool, display_callback: Optional[Callable] = None, *, use_startpos: bool = True, is_newgame: bool = False, moves: Optional[str] = None, multipv: int = 1) -> Tuple[str, str, List[str]]:
+    def get_bestmove(self, fen: str, side: bool, display_callback: Optional[Callable] = None, *, use_startpos: bool = True, is_newgame: bool = False, moves: Optional[str] = None, multipv: int = 1, abort_check: Optional[Callable[[], bool]] = None) -> Tuple[str, str, List[str]]:
         """获取最佳走法
+        Args:
+            abort_check: 可选回调；拿到分析锁后发现本次分析已过期（有更新的局面请求）时返回 True，
+                         直接放弃本轮，避免排队堆积的旧请求逐个再耗一次思考时间。
         Returns:
             (best_move, fen_string, pvs_list)
         """
@@ -393,6 +447,11 @@ class ChessEngine:
             self.analysis_lock.acquire()
 
         try:
+            # 排队期间可能已有更新的局面请求，过期任务直接放弃，不再白跑一轮
+            if abort_check is not None and abort_check():
+                logger.debug("分析请求已过期（已有更新局面），跳过本轮引擎搜索")
+                return '', '', []
+
             # 此时我们拥有独占锁 且 （如果有前任务）前任务已结束
             # 引擎未初始化或已退出时在这里自动重启（必须在锁内，避免并发 start/read 竞态）
             if not self._ensure_alive():

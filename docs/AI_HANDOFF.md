@@ -93,7 +93,7 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发 | `start_process_worker`、`process_worker`（694）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`（712）、`result_handler_worker`（734） |
 | `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程、手动刷新（硬重置） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183）、`manually_capture_once`（258） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
-| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→3–10 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调 | `_get_default_engine_path`、`start`、`resolve_go_command`、`get_bestmove`、裸局面重试 |
+| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调 | `_get_default_engine_path`、`start`、`resolve_go_command`、`get_bestmove`、裸局面重试 |
 | `chess/history.py` | 走子历史与 FEN 锚点（中断恢复） | `MoveHistory` |
 | `chess/hash_checker.py` | 稳定帧/dHash 过滤（连续模式每帧入队，主要用于重试/手动路径） | `filter_stable_frame` |
 | `chess/marker_detector.py` | 棋盘标记点（`.` 提示点等）检测 | — |
@@ -230,7 +230,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 ### 5.4 轮次、结算与引擎
 
 - `checker.py` 基于棋盘数组 + 走子历史做合法性与轮次判断；结算画面/异常遮挡有 latch，且「结算 latch 只在空棋盘触发、棋子数 ≥6 才释放」（提交 `06b70c0`），防止误读导致永久卡在「等待对弈」。
-- 引擎路径与参数见 CONFIG §6 / §2.3。`goParam=depth` 会被换算成 3–10 秒 `movetime`（`engine.py:247-256`）；引擎进程崩溃自动重启一次；历史 FEN 不一致导致 Pikafish 静默挂死时退化为裸局面重试。
+- 引擎路径与参数见 CONFIG §6 / §2.3。`goParam=depth` 会被换算成 2–8 秒 `movetime`（`engine.py::resolve_go_command`，depth 20 → 3 秒）；引擎进程崩溃自动重启一次；历史 FEN 不一致导致 Pikafish 静默挂死时退化为裸局面重试。
 - 推荐结果通过 UI 文字（如「推荐走法：俥八进五」）与棋盘箭头展示；`board_display.py` 负责箭头动画。
 
 ### 5.5 助手窗口几何与持久化（2026-12-21 修复）
@@ -281,7 +281,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 实测（合成帧全量 90 格）：全量识别帧 ~136 ms → ~113 ms（其中 ONNX 批量推理约 93 ms 占大头）。
 
 **引擎默认参数与 UI**
-- 默认 `engine_params` 为 `{"movetime": "8000", "depth": "20", "goParam": "depth"}`（界面显示 `20`，实际仍是 8 秒预算；12-28 晚曾默认切到 `movetime`，因界面显示毫秒 8000/2000 不符合使用习惯而回退为 `depth`）；`engine.resolve_go_command()` 统一换算并做数值钳制；参数数字悬停 tooltip 显示实际计时（`describe_engine_budget`）。
+- 默认 `engine_params` 为 `{"movetime": "8000", "depth": "20", "goParam": "depth"}`（界面显示 `20`，实际按 3 秒预算；12-28 晚曾默认切到 `movetime`，因界面显示毫秒 8000/2000 不符合使用习惯而回退为 `depth`）；`engine.resolve_go_command()` 统一换算并做数值钳制；参数数字悬停 tooltip 显示实际计时（`describe_engine_budget`）。
 
 **工程化**
 - 新增 `tests/`（unittest，38 项全过，离线 <1 s）：坐标映射、奶油色掩码等价性、圆盘中心/边缘吸附、提示遮罩、dHash、FEN 生成/中文着法转换、`_fen_plausible`、引擎预算换算、配置合并、checker 合法走子、单实例锁。
@@ -290,7 +290,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 6.2 2026-12-28 22:50 实局现场排查与修复
 
-**现象 1：参数框显示几千（8000 → 用户按 − 到 2000）** — 因为默认 `goParam` 被改成 `movetime`，界面直接显示毫秒。已回退默认 `goParam="depth"`（显示 `20`，等效 8 s），并同步清理了运行时 `%APPDATA%\ChessHelper\game_config.json` 里的 `goParam/movetime`。
+**现象 1：参数框显示几千（8000 → 用户按 − 到 2000）** — 因为默认 `goParam` 被改成 `movetime`，界面直接显示毫秒。已回退默认 `goParam="depth"`（显示 `20`），并同步清理了运行时 `%APPDATA%\ChessHelper\game_config.json` 里的 `goParam/movetime`。
 
 **现象 2：界面持续「引擎分析失败: 'NoneType' object has no attribute 'stdout'」、随后 `引擎未初始化`**
 - 实际日志：`22:35:16` 起 repeatedly 报错；py-spy 显示 `Thread-108 (run_analysis)` 在 `engine.py:374 _read_output_with_timeout` 活跃空转；系统中已无 `pikafish.exe` 进程。
@@ -302,8 +302,21 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - `start()`：清理残留进程/句柄、`CREATE_NO_WINDOW`（避免 pythonw 启动时给引擎弹独立控制台，关闭会连带杀掉引擎）、stderr 追加写入 `%APPDATA%\ChessHelper\logs\pikafish_stderr.log`、校验 `uciok`/`readyok` 并在启动即退出时抛出带退出码的错误。
   - `quit()` 统一走 `_cleanup_process_locked`；`__del__` 包 try/except。
 - **诊断补强**：`app/tools/log_config.py` 的 `ENABLED_MODULES` 加入 `"app.chess.engine"`，引擎的启动/重启/EOF 日志才会进 `gui_*.err.log`（此前被 loguru filter 静默过滤，完全看不到）。
-- **验证**：独立脚本 `get_bestmove` 正常 8.00 s 出着；带非法 `moves="a3e3"` 调用自动重启 + 裸 FEN 重试 8.65 s 返回 `b6b1`；之后普通调用 8.00 s 且进程存活；实局重启后助手界面显示「推荐走法：车9平8」、参数框 `20`，日志无 ERROR；38 项 unittest 通过。
-- **遗留**：`start()` 偶发首次抛 `exit code=5`（引擎进程刚起即退，stderr 为空，重试即好），暂未定位，目前由 `_ensure_alive` 自动重试兜底；若频繁出现需进一步抓 `pikafish.exe` 启动参数/事件日志。
+- **验证**：独立脚本 `get_bestmove` 8.00 s 出着（当时预算）；带非法 `moves="a3e3"` 调用自动重启 + 裸 FEN 重试 8.65 s 返回 `b6b1`；之后普通调用正常且进程存活；实局重启后助手界面显示「推荐走法：车9平8」、参数框 `20`，日志无 ERROR；38 项 unittest 通过。
+- **遗留（已于 §6.3 处理）**：`start()` 偶发首次抛 `exit code=5`（引擎进程刚起即退，stderr 为空，重试即好）。
+
+### 6.3 2026-12-28 23:00 响应速度与引擎启动自愈
+
+**反应慢（实局日志每步 8.0 s）**
+- 日志显示每次「开始引擎分析 → Engine Analysis Done」固定 8 秒：默认 `depth 20` 按 `400 ms/单位` 换算成 8 s；且画面抖动时 2–3 个请求排队，旧请求逐个也要再跑 8 s。
+- 调整：`DEPTH_MS_PER_UNIT = 150`、钳制 2–8 s（`depth 20 → 3.0 s`，界面仍显示 `20`，tooltip 显示「实际计时 3.0 秒（2–8 秒）」）；实测 1.5 s 达 depth 24、3 s 达 depth 27，3 秒足够强。
+- 过期分析去重：`ChessProcess._analysis_seq` 递增代次；`get_bestmove(..., abort_check=is_stale)` 在拿到锁后过期即返回（不跑搜索），`run_analysis` 在搜索后再次判断，过期结果直接丢弃、不推送。实测排队旧请求 0.00 s 放弃，正常请求 3.00 s 返回。
+
+**exit code=5 启动失败**
+- 本地连续 95 次启动复测 0 次复现（含完整 uci/setoption/isready 握手 30 次、`ChessEngine.start()` 40 次、25 次直接 Popen），确认为偶发一次性失败（stderr 为空）。
+- 修复：`start()` 内部重试 `ENGINE_START_ATTEMPTS = 3` 次（间隔 0.3 s），失败日志带退出码与 stderr 尾部；stderr 文件改为追加写并带时间戳/尝试序号头（之前每次 `"w"` 覆盖导致现场丢失）；`_initialize_engine` 校验 `readyok`；`_start_reader` 每次启动独立 `_eof_event`，避免旧读线程误置新进程 EOF。模拟首次 exit 5 → 第 2 次重试成功（0.86 s）。
+- 实测：默认调用 3.00 s；`abort_check=True` 0.000 s 返回；模拟重试成功；38 项 unittest 通过。
+- 排障补强（23:03 现场又遇到一次 app 进程内 Pikafish 全部秒退、stderr 空，重启助手后立即恢复；连续手动启动 95 次与同方式 pythonw 启动均未复现）：`_start_once` 记录拉起 pid 与路径；`_send_command` 返回是否写入成功，`uci` 写入失败单独报错；`uci`/`readyok` 握手失败时先等 0.15 s 再取退出码；stderr 改追加写保留历史。以后再出现可从 `gui_*.err.log` 与 `%APPDATA%\ChessHelper\logs\pikafish_stderr.log` 直接看到退出码和原因。
 
 ---
 
@@ -318,7 +331,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。主题、模式、皮肤索引、侧锁、重启间隔、引擎参数、定位区域都会触发 `save_config()`（原子写运行时文件）。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
 8. **日志位置反直觉**：Windows 上文件日志在 `C:\Users\<用户>\Library\Logs\chess-helper-app\`（代码用 `~/Library/Logs`，沿用 macOS 路径习惯），不在 `%APPDATA%`。
 9. **DEBUG 不可见**：大量诊断是 `print`，不进日志文件；必须用重定向方式启动才能看到 `[continuous] region=`、`[DEBUG_GRID]`、`定时清理重启` 等。
-10. **引擎参数语义**：depth 模式实际被换算成 3–10 s 时间预算（§5.4），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
+10. **引擎参数语义**：depth 模式实际被换算成 2–8 s 时间预算（§6.3，depth 20 = 3 s），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
 11. **自动重启的调试干扰**：30 分钟后进程会被替换；长时间 py-spy/复现实验时先把 `auto_restart_minutes` 设 0。自动重启的新进程没有重定向 stdout（detached），其 print 不落 `gui_out.log`。
 12. **共享 conda 环境**：`.venv` 的 base 是 `D:\miniconda\envs\myenv`；不要卸载/升级该环境里的包，也不要删除它。依赖安装优先装进 `.venv`（`.\.venv\Scripts\python.exe -m pip install ...`）。
 13. **网络/GitHub**：2026-12-26 00:0x 实测 `git ls-remote` 首次耗时约 1–2 分钟但成功（直连，未配置 git 代理；本机有 v2rayN 监听 127.0.0.1:10808，**不要替用户改 v2rayN**）。push 若长时间无响应，先让用户确认代理/网络，最多重试 1–2 次；不要反复强杀 git 进程。
@@ -392,7 +405,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆。
 - [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，38 项）；FEN 校验、配置合并等也覆盖。
-- [x] 引擎默认参数评估：保持默认 `depth 20`（界面显示 20，实际按 8 秒限时；曾试 `movetime` 默认，因界面毫秒显示被回退），参数悬停 tooltip 说明实际耗时。
+- [x] 引擎默认参数评估：保持默认 `depth 20` 显示，实际按 3 秒限时（12-28 23:00 由 8 秒调低，§6.3），参数悬停 tooltip 说明实际耗时。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
 **工程 / 分发**

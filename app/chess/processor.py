@@ -85,6 +85,8 @@ class ChessProcess:
         self.history = history
         self.context = context
         self.use_startpos = False
+        # 分析代次：每次请求递增，只有最新一次请求的搜索结果允许发布
+        self._analysis_seq = 0
         
         # 使用单例 Recognizer 以保持内部缓存
         self.recognizer = self.context.get_recognizer()
@@ -551,8 +553,19 @@ class ChessProcess:
             return BoardAnalysisState()
         
         # 4. 定义后台任务
+        self._analysis_seq += 1
+        analysis_seq = self._analysis_seq
+
+        def is_stale():
+            return analysis_seq != self._analysis_seq
+
         def run_analysis():
             try:
+                # 已有更新的局面请求时直接放弃，避免旧线程白占引擎
+                if is_stale():
+                    logger.debug("跳过过期分析请求（已有更新局面）")
+                    return
+
                 # [Watchdog] 启动看门狗定时器，防止引擎计算超时卡死
                 # 设定30秒超时（比引擎内部35秒超时提前5秒panic）
                 watchdog_timer = threading.Timer(30.0, self.engine.stop_analysis)
@@ -567,11 +580,17 @@ class ChessProcess:
                         use_startpos=use_startpos,
                         is_newgame=is_newgame, 
                         moves=moves,
-                        multipv=1 
+                        multipv=1,
+                        abort_check=is_stale,
                     )
                 finally:
                     # 无论成功或异常，必须取消定时器
                     watchdog_timer.cancel()
+
+                # 搜索期间又来了更新的局面请求：丢弃这次过期结果
+                if is_stale():
+                    logger.debug(f"丢弃过期分析结果: {move}")
+                    return
                 
                 # 存储备选着法
                 self.checker.last_pvs = pvs

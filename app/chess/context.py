@@ -10,8 +10,9 @@ from app.tools import utils
 from app.chess.history import MoveHistory 
 
 # 引擎参数的出厂默认值（首次运行 / 配置缺省时使用）。
-# 2026-12-28 起默认用 movetime 8000ms：与原来 depth=20 换算后的 8 秒预算等价，
-# 但界面上显示的是真实毫秒数，不再让人误以为 depth=20 会深搜很久。
+# 默认保持 depth 20（界面显示 20，符合使用习惯）；实际时间预算由 engine.resolve_go_command
+# 换算（20 × 150 ms = 3 秒）。12-28 晚曾试过默认改 movetime，因界面直接显示毫秒
+# 8000/2000 造成困惑而回退为 depth 默认。
 DEFAULT_ENGINE_PARAMS = {"movetime": "8000", "depth": "20", "goParam": "depth"}
 
 # 运行时配置（用户改动、本机标定）写到用户数据目录，仓库内的 game_config.json

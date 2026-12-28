@@ -117,22 +117,23 @@
 |---|---|
 | `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。UI 参数菜单可切换（`main_window.py` 约 273–284、843–855 行）。**默认 `"depth"`（界面显示 `20`）**；切到 `movetime` 时参数框直接显示毫秒数（如 `8000`），注意 2000–20000 的加减步长为 2000 |
 | `depth` | 深度值（UCI `go depth N` 的意图值），UI 加减范围约 2–200；默认 `20` |
-| `movetime` | 时间预算毫秒，UI 加减范围约 2000–20000；默认 `8000`（8 秒），仅在 `goParam="movetime"` 时显示/生效 |
+| `movetime` | 时间预算毫秒，UI 加减范围约 2000–20000；默认 `8000`，仅在 `goParam="movetime"` 时显示/生效（非法值回退 `3000`） |
 
 **实现细节（`app/chess/engine.py::resolve_go_command`）**：Pikafish 在同时给 depth 时会忽略 movetime，而无界深搜在复杂局面可能超过 35 秒读超时，所以 `goParam="depth"` 时程序会把深度意图**换算成有界时间预算**：
 
 ```
-goParam="depth"  → 实际 movetime(ms) = clamp(depth * 400, 3000, 10000)
-goParam="movetime" → 直接使用 movetime（限制在 1000–60000 ms；非法值回退 8000）
+goParam="depth"  → 实际 movetime(ms) = clamp(depth * 150, 2000, 8000)
+goParam="movetime" → 直接使用 movetime（限制在 1000–60000 ms；非法值回退 3000）
 ```
 
-即 depth=20 → 8000 ms；depth ≥ 25 都封顶 10000 ms。**默认 `depth=20` 与 `movetime=8000` 的实际耗时相同**；12-28 曾试过把默认切到 `movetime`，但界面直接显示毫秒（8000、按 − 后 2000）不符合"20 步"的使用习惯，已回退为 `depth` 默认。鼠标悬停在参数数字上会显示实际计时的 tooltip（`describe_engine_budget`）。
+即 **depth=20 → 3000 ms（3 秒）**；depth ≤ 13 为 2000 ms 下限，depth ≥ 54 封顶 8000 ms。12-28 实测 1.5 s 可达 depth 24、3 s 可达 depth 27，原 `depth * 400 = 8 秒` 的默认预算明显偏慢，已调为 3 秒（界面上仍显示 `20`）。12-28 曾试过把默认切到 `movetime`，但界面直接显示毫秒（8000、按 − 后 2000）不符合"20 步"的使用习惯，已回退为 `depth` 默认。鼠标悬停在参数数字上会显示实际计时的 tooltip（`describe_engine_budget`）。
 
 **引擎崩溃/非法命令的处理**：Pikafish 收到与局面不匹配的 `position ... moves ...`（例如识别抖动产生的非法着法序列）会打印 `CRITICAL ERROR: ... Illegal move: <move>` 并直接退出（实测 exit code 1/5）。现处理方式：
 
 - 引擎 stdout 由后台读线程写入队列（`_start_reader`），读端带超时、遇 EOF 立即返回，**不再在进程退出后忙等 35 秒**；
 - `_eof_event` / `poll()` 判定引擎已退出 → `_ensure_alive()` 重启引擎（`CREATE_NO_WINDOW`，stderr 追加到 `%APPDATA%\ChessHelper\logs\pikafish_stderr.log`）→ **改用不含 moves 的裸 FEN 重试一次**；确认无着法且引擎仍活着时才走"静默挂死退化重试"分支；
-- 启动握手要求收到 `uciok`/`readyok`，超时或引擎启动后立即退出时 `start()` 记录具体原因并返回 False，下一次分析请求会自动再试。
+- 启动握手要求收到 `uciok`/`readyok`；`start()` 内部对"启动后立即退出"（如偶发 exit code 5）**自动重试 3 次**（间隔 0.3 s），每次都把 stderr 以追加方式写入 `%APPDATA%\ChessHelper\logs\pikafish_stderr.log`（带时间戳与尝试序号），最终失败时把退出码与 stderr 尾部写进日志；
+- 并发分析用递增的 `analysis_seq` 去重：新局面上门时 `get_bestmove(abort_check=...)` 会让排队中的旧请求拿到锁后立即放弃、过期的搜索结果直接丢弃，不再出现旧请求逐个白跑一轮。
 
 ---
 
