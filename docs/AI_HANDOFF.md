@@ -739,7 +739,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-29 凌晨 02:10–03:40：无人值守自动续局 + 死锁修复 + 兵卒位置校验（本地提交，**未推送**）
 
-- 本地 `main` 领先 `origin/main` 23 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
+- 本地 `main` 领先 `origin/main` 21 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
   - `docs: record unattended auto-rematch, deadlock fix, pawn validation and mini-program hang recovery`（§6.10、§9.7、§10、§11）
   - `7971909` fix(processor): reject FENs with pawns on invalid squares before engine call（§6.10-3）
   - `1c12476` fix(auto_rematch): avoid cross-thread deadlock, trigger on button visibility, log module（§6.10-1/2）
