@@ -57,7 +57,8 @@ class TestConfigMerge(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "app", "json", "game_config.json"), "r", encoding="utf-8") as f:
             cfg = json.load(f)
         self.assertEqual(cfg["engine_params"], DEFAULT_ENGINE_PARAMS)
-        self.assertEqual(cfg["engine_params"]["goParam"], "movetime")
+        self.assertEqual(cfg["engine_params"]["goParam"], "depth")
+        self.assertEqual(cfg["engine_params"]["depth"], "20")
         self.assertEqual(cfg["engine_params"]["movetime"], "8000")
         for platform in ("JJ", "TT"):
             self.assertEqual(len(cfg[platform]["board_coords"]["x"]), 9)

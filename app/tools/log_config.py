@@ -12,7 +12,8 @@ logger.remove()
 # 允许显示日志的模块列表（可根据需要修改）
 ENABLED_MODULES = [
     "app.chess.checker",
-    "app.chess.processor", 
+    "app.chess.processor",
+    "app.chess.engine",
     # "app.chess.recognizer",
 ]
 

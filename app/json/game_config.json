@@ -102,6 +102,6 @@
     "engine_params": {
         "movetime": "8000",
         "depth": "20",
-        "goParam": "movetime"
+        "goParam": "depth"
     }
 }

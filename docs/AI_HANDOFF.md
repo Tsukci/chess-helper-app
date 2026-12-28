@@ -281,12 +281,29 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 实测（合成帧全量 90 格）：全量识别帧 ~136 ms → ~113 ms（其中 ONNX 批量推理约 93 ms 占大头）。
 
 **引擎默认参数与 UI**
-- 默认 `engine_params` 改为 `{"movetime": "8000", "depth": "20", "goParam": "movetime"}`（与旧 `depth=20` 的 8000 ms 预算等价，显示更直观）；`engine.resolve_go_command()` 统一换算并做数值钳制；参数数字悬停 tooltip 显示实际计时（`describe_engine_budget`）。
+- 默认 `engine_params` 为 `{"movetime": "8000", "depth": "20", "goParam": "depth"}`（界面显示 `20`，实际仍是 8 秒预算；12-28 晚曾默认切到 `movetime`，因界面显示毫秒 8000/2000 不符合使用习惯而回退为 `depth`）；`engine.resolve_go_command()` 统一换算并做数值钳制；参数数字悬停 tooltip 显示实际计时（`describe_engine_budget`）。
 
 **工程化**
 - 新增 `tests/`（unittest，38 项全过，离线 <1 s）：坐标映射、奶油色掩码等价性、圆盘中心/边缘吸附、提示遮罩、dHash、FEN 生成/中文着法转换、`_fen_plausible`、引擎预算换算、配置合并、checker 合法走子、单实例锁。
 - 新增 `.github/workflows/ci.yml`：Windows runner 上 py_compile + unittest（只装 numpy/opencv/onnxruntime/pillow/ImageHash/loguru）。
 - `requirements-windows.txt` 的 numpy 对齐为 2.2.6（与锁文件/实测一致）。
+
+### 6.2 2026-12-28 22:50 实局现场排查与修复
+
+**现象 1：参数框显示几千（8000 → 用户按 − 到 2000）** — 因为默认 `goParam` 被改成 `movetime`，界面直接显示毫秒。已回退默认 `goParam="depth"`（显示 `20`，等效 8 s），并同步清理了运行时 `%APPDATA%\ChessHelper\game_config.json` 里的 `goParam/movetime`。
+
+**现象 2：界面持续「引擎分析失败: 'NoneType' object has no attribute 'stdout'」、随后 `引擎未初始化`**
+- 实际日志：`22:35:16` 起 repeatedly 报错；py-spy 显示 `Thread-108 (run_analysis)` 在 `engine.py:374 _read_output_with_timeout` 活跃空转；系统中已无 `pikafish.exe` 进程。
+- **根因**：Pikafish 收到 `position ... moves ...` 中与局面不匹配的非法着法（识别抖动污染历史着法）时会打印 `CRITICAL ERROR: ... Illegal move: a3e3` 并直接退出（实测 `position fen ... w moves a3e3` 后进程退出）。旧代码在进程退出后 `stdout.readline()` 持续返回 `''` → 读循环忙等 35 s 占总 CPU 并长期持有 `analysis_lock`；并发线程看到半死状态把 `self.process` 置 None/重启失败，于是全部报 `NoneType` / `引擎未初始化`。
+- **修复（`app/chess/engine.py`）**：
+  - 新增后台读线程 `_start_reader` + 行队列；`_read_output_with_timeout` / `_wait_for_response` 用 `queue.get(timeout)` 读，遇 EOF（`None` 哨兵 + `_eof_event`）立刻返回，不再忙等、不再碰全局 `self.process.stdout`。
+  - `get_bestmove` 把 `_ensure_alive()` 移入 `analysis_lock` 内部；引擎队列读空时先 drain 残留输出。
+  - 引擎在分析中退出（`_eof_event` 或 `poll()!=None`）→ 重启后**改用裸 FEN（moves=None）重试一次**；仅当引擎仍活着且静默时才走原「无 moves 退化」分支。
+  - `start()`：清理残留进程/句柄、`CREATE_NO_WINDOW`（避免 pythonw 启动时给引擎弹独立控制台，关闭会连带杀掉引擎）、stderr 追加写入 `%APPDATA%\ChessHelper\logs\pikafish_stderr.log`、校验 `uciok`/`readyok` 并在启动即退出时抛出带退出码的错误。
+  - `quit()` 统一走 `_cleanup_process_locked`；`__del__` 包 try/except。
+- **诊断补强**：`app/tools/log_config.py` 的 `ENABLED_MODULES` 加入 `"app.chess.engine"`，引擎的启动/重启/EOF 日志才会进 `gui_*.err.log`（此前被 loguru filter 静默过滤，完全看不到）。
+- **验证**：独立脚本 `get_bestmove` 正常 8.00 s 出着；带非法 `moves="a3e3"` 调用自动重启 + 裸 FEN 重试 8.65 s 返回 `b6b1`；之后普通调用 8.00 s 且进程存活；实局重启后助手界面显示「推荐走法：车9平8」、参数框 `20`，日志无 ERROR；38 项 unittest 通过。
+- **遗留**：`start()` 偶发首次抛 `exit code=5`（引擎进程刚起即退，stderr 为空，重试即好），暂未定位，目前由 `_ensure_alive` 自动重试兜底；若频繁出现需进一步抓 `pikafish.exe` 启动参数/事件日志。
 
 ---
 
@@ -375,7 +392,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆。
 - [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，38 项）；FEN 校验、配置合并等也覆盖。
-- [x] 引擎默认参数评估：默认改为 `movetime 8000`（等价旧 depth=20），参数悬停 tooltip 说明实际耗时。
+- [x] 引擎默认参数评估：保持默认 `depth 20`（界面显示 20，实际按 8 秒限时；曾试 `movetime` 默认，因界面毫秒显示被回退），参数悬停 tooltip 说明实际耗时。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
 **工程 / 分发**

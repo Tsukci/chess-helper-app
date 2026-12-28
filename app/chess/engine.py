@@ -1,6 +1,7 @@
 import time
 import os
 import sys
+import queue
 import subprocess
 import threading
 from typing import Optional, Tuple, List, Callable
@@ -83,6 +84,10 @@ class ChessEngine:
         self.lock = threading.Lock()
         self.analysis_lock = threading.Lock()
         self.is_initialized = False
+        self._line_queue: Optional[queue.Queue] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._stderr_handle = None
+        self._eof_event = threading.Event()  # 引擎 stdout 已 EOF（进程退出或正在退出）
         
     @staticmethod
     def _resolve_engine_path(p: str) -> str:
@@ -108,6 +113,76 @@ class ChessEngine:
         # 如果都不存在，返回用户数据目录路径（用于首次复制）
         return user_engine_path
     
+    def _stderr_log_path(self) -> str:
+        """引擎 stderr 落盘路径（用于排查引擎崩溃原因）。"""
+        try:
+            from app.tools.utils import app_data_path
+            path = app_data_path(os.path.join("logs", "pikafish_stderr.log"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return path
+        except Exception:
+            return os.path.join(os.getcwd(), "pikafish_stderr.log")
+
+    def _cleanup_process_locked(self):
+        """关闭进程句柄/管道/读线程，调用方需持有 self.lock（或独占该引擎实例）。"""
+        proc = self.process
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1)
+            except Exception:
+                pass
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        handle = getattr(self, "_stderr_handle", None)
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+            self._stderr_handle = None
+        self._line_queue = None
+        self._reader_thread = None
+
+    def _start_reader(self, proc):
+        """后台线程把引擎 stdout 行写入队列，读端带超时、不忙等、不阻塞。"""
+        q: "queue.Queue" = queue.Queue()
+        self._line_queue = q
+        self._eof_event.clear()
+
+        def _pump():
+            try:
+                for raw in iter(proc.stdout.readline, ''):
+                    if not raw:
+                        break
+                    q.put(raw.strip())
+            except Exception:
+                pass
+            finally:
+                self._eof_event.set()
+                q.put(None)  # EOF：引擎进程已退出
+
+        t = threading.Thread(target=_pump, name="pikafish-reader", daemon=True)
+        t.start()
+        self._reader_thread = t
+
+    def _drain_line_queue(self):
+        """丢弃队列中上一次搜索残留的输出（例如 stop 触发的 bestmove (none)）。"""
+        q = self._line_queue
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
+
     def start(self) -> bool:
         """启动引擎"""
         with self.lock:
@@ -115,12 +190,17 @@ class ChessEngine:
                 if self.process is not None and self.process.poll() is None:
                     print("引擎已经在运行")
                     return True
-                
+
+                # 清理上一次遗留的进程/句柄
+                self._cleanup_process_locked()
+                self.process = None
+                self.is_initialized = False
+
                 # 检查引擎文件是否存在
                 if not os.path.exists(self.engine_path):
                     logger.error(f"引擎文件不存在: {self.engine_path}")
                     return False
-                
+
                 # 确保可执行权限
                 try:
                     if os.path.exists(self.engine_path) and not os.access(self.engine_path, os.X_OK):
@@ -128,30 +208,54 @@ class ChessEngine:
                 except Exception:
                     pass
 
-                self.process = subprocess.Popen(
-                    self.engine_path,
+                # 引擎 stderr 写入文件：既避免管道写满阻塞，也保留崩溃现场
+                stderr_target = subprocess.DEVNULL
+                try:
+                    self._stderr_handle = open(self._stderr_log_path(), "w", encoding="utf-8", errors="replace")
+                    stderr_target = self._stderr_handle
+                except Exception:
+                    self._stderr_handle = None
+
+                popen_kwargs = dict(
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True
+                    stderr=stderr_target,
+                    text=True,
+                    bufsize=1,
                 )
-                
+                if sys.platform == "win32":
+                    # 不分配控制台窗口：pythonw/无控制台启动时也能运行，且不会被误关
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+                self.process = subprocess.Popen(self.engine_path, **popen_kwargs)
+                self._start_reader(self.process)
                 self._initialize_engine()
+
+                if self.process is None or self.process.poll() is not None:
+                    code = self.process.returncode if self.process is not None else None
+                    raise RuntimeError(f"引擎启动后立即退出 (exit code={code})")
+
                 self.is_initialized = True
                 logger.info("引擎启动成功")
                 return True
-                
+
             except Exception as e:
                 logger.error(f"启动引擎时出错：{e}")
+                self._cleanup_process_locked()
                 self.process = None
                 self.is_initialized = False
                 return False
-    
+
     def _ensure_alive(self) -> bool:
         """引擎进程意外退出时自动重启，避免后续分析全部空等超时"""
-        if self.process is not None and self.process.poll() is None:
+        if self.process is not None and self.process.poll() is None and not self._eof_event.is_set():
             return True
-        logger.warning("引擎进程已退出，尝试自动重启")
+        if self.process is not None:
+            code = self.process.poll()
+            logger.warning(f"引擎进程已退出 (exit code={code})，尝试自动重启")
+        elif self.is_initialized:
+            logger.warning("引擎进程不存在，尝试自动重启")
+        self._cleanup_process_locked()
         self.process = None
         self.is_initialized = False
         return self.start()
@@ -159,40 +263,46 @@ class ChessEngine:
     def _initialize_engine(self):
         """初始化引擎设置"""
         self._send_command('uci')
-        self._wait_for_response('uciok', timeout=1)
-        
+        lines = self._wait_for_response('uciok', timeout=3)
+        if not any('uciok' in ln for ln in lines):
+            raise RuntimeError(f"引擎未响应 uci（最后一次输出: {lines[-3:] if lines else '无输出'}）")
+
         self._send_command(f'setoption name Threads value {self.threads}')
         self._send_command(f'setoption name Hash value {self.hash_size}')
         time.sleep(0.2)
-        
+
         self._send_command('isready')
-        self._wait_for_response('readyok', timeout=1)
-    
+        self._wait_for_response('readyok', timeout=5)
+
     def quit(self):
         """停止引擎"""
         with self.lock:
-            if self.process and self.process.poll() is None:
+            proc = self.process
+            stopped = False
+            if proc and proc.poll() is None:
                 try:
                     # 先尝试发送quit命令让引擎优雅退出
                     self._send_command('quit')
                     # 等待引擎进程自然结束
-                    self.process.wait(timeout=1)
+                    proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    # 如果1秒内没结束，强制终止
-                    self.process.terminate()
-                    self.process.wait(timeout=2)
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
                 except Exception:
-                    # 如果发送命令失败，直接终止进程
-                    self.process.terminate()
-                    self.process.wait(timeout=2)
-                finally:
-                    # 如果进程仍然存在，强制杀死
-                    if self.process and self.process.poll() is None:
-                        self.process.kill()
-                        self.process.wait(timeout=1)
-                    self.process = None
-                    self.is_initialized = False
-                    logger.info("引擎已停止")
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                stopped = True
+            self._cleanup_process_locked()
+            self.process = None
+            self.is_initialized = False
+            if stopped:
+                logger.info("引擎已停止")
     
     def _send_command(self, command: str):
         """发送命令到引擎"""
@@ -215,20 +325,26 @@ class ChessEngine:
             logger.error(f"Failed to send stop command: {e}")
     
     def _wait_for_response(self, keyword: str, timeout: float = 1.0) -> List[str]:
-        """等待引擎响应，直到包含指定关键字"""
-        if not self.process:
+        """等待引擎响应，直到包含指定关键字（基于读线程队列，带真实超时）。"""
+        q = self._line_queue
+        if q is None:
             return []
-        
+
         lines = []
-        start_time = time.time()
-        
-        while time.time() - start_time < timeout:
-            output = self.process.stdout.readline().strip()
-            if output:
-                lines.append(output)
-                if keyword in output:
-                    break
-        
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                raw = q.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if raw is None:  # EOF：引擎进程已退出
+                break
+            lines.append(raw)
+            if keyword in raw:
+                break
         return lines
     
     def new_game(self):
@@ -258,6 +374,8 @@ class ChessEngine:
         """
         发送go命令和读取结果
         """
+        # 清掉上一次分析残留的输出（stop 触发的 bestmove (none) 等）
+        self._drain_line_queue()
         self._send_command(f"go {param} {value}")
         return self._read_output_with_timeout(35)
 
@@ -266,11 +384,6 @@ class ChessEngine:
         Returns:
             (best_move, fen_string, pvs_list)
         """
-        if not self.is_initialized:
-            raise RuntimeError("引擎未初始化")
-        if not self._ensure_alive():
-            return None, '', []
-        
         # 尝试获取分析锁
         # 如果获取失败，说明有其他线程正在分析，发送stop尝试中断它
         if not self.analysis_lock.acquire(blocking=False):
@@ -278,9 +391,13 @@ class ChessEngine:
             self._send_command('stop')
             # 阻塞等待，直到上一个任务释放锁
             self.analysis_lock.acquire()
-            
+
         try:
             # 此时我们拥有独占锁 且 （如果有前任务）前任务已结束
+            # 引擎未初始化或已退出时在这里自动重启（必须在锁内，避免并发 start/read 竞态）
+            if not self._ensure_alive():
+                raise RuntimeError("引擎未初始化或启动失败")
+
             # 再次发送 stop 确保引擎状态 (对于某些情况可能多余，但比较稳妥)
             self._send_command('stop')
             
@@ -303,16 +420,20 @@ class ChessEngine:
             self._position(fen_string, use_startpos=use_startpos, moves=moves)
             lines, best_move, pvs = self._go(param, value)
 
-            # 引擎在分析中崩溃：重启后重试一次，而不是报"未返回有效着法"
-            if not lines and (self.process is None or self.process.poll() is not None):
-                logger.warning("引擎在分析中退出，重启后重试一次")
+            # Pikafish 对「与局面不匹配的非法着法序列」会直接打印 CRITICAL ERROR 并退出；
+            # 引擎在分析中消失时：重启，并改用不含 moves 的裸局面重试一次。
+            engine_died = self._eof_event.is_set() or self.process is None or self.process.poll() is not None
+            if engine_died and not best_move:
+                logger.warning("引擎在分析中退出（多为历史着法与当前局面不匹配），重启后改用裸局面重试")
                 if self._ensure_alive():
-                    self._position(fen_string, use_startpos=use_startpos, moves=moves)
+                    if is_newgame:
+                        self.new_game()
+                    self._position(fen_string, use_startpos=use_startpos, moves=None)
                     lines, best_move, pvs = self._go(param, value)
 
             # 历史着法与 FEN 坐标系不一致时 Pikafish 会静默挂死（无任何输出）；
             # 退化为裸局面重试一次，保证仍能给出推荐着法。
-            if not lines and moves:
+            if not lines and moves and not engine_died:
                 logger.warning("Engine silent with move list; retrying without moves")
                 self._position(fen_string, use_startpos=use_startpos, moves=None)
                 lines, best_move, pvs = self._go(param, value)
@@ -358,7 +479,9 @@ class ChessEngine:
 
 
     def _read_output_with_timeout(self, timeout: float = 1.0) -> Tuple[List[str], str, List[dict]]:
-        """读取引擎输出，带超时控制
+        """读取引擎输出，带超时控制（基于读线程队列）：
+        - 引擎进程退出（EOF）时立刻返回，不会空转；
+        - 引擎沉默到超时也准时返回，由上层决定重启/退化重试。
         Returns:
             lines: 所有输出行
             best_move: bestmove 行
@@ -366,59 +489,77 @@ class ChessEngine:
         """
         lines = []
         best_move = ''
-        pvs = {} # Key: multipv_id, Value: info_dict
-        
-        start_time = time.time()
-        
-        while time.time() - start_time < timeout:
-            output = self.process.stdout.readline().strip()
-            if output:
-                lines.append(output)
-                if output.startswith('info') and ' multipv ' in output and ' pv ' in output:
-                    # 解析 info 行
-                    try:
-                        parts = output.split()
-                        
-                        # 提取 multipv ID
-                        multipv_idx = -1
-                        if 'multipv' in parts:
-                            multipv_idx = int(parts[parts.index('multipv') + 1])
-                        
-                        # 提取 pv 字符串 (从 pv 之后所有内容)
-                        pv_str = ""
-                        if 'pv' in parts:
-                            pv_start = parts.index('pv') + 1
-                            pv_str = " ".join(parts[pv_start:])
-                        
-                        # 存入字典 (后续的更新会覆盖前面的，保证保留同一 depth 最新的)
-                        # 注意：info 行可能很多，我们只关心最后出现的
-                        if multipv_idx != -1:
-                            pvs[multipv_idx] = {'multipv': multipv_idx, 'pv_str': pv_str}
-                            
-                    except Exception:
-                        pass
-                        
-                if "bestmove" in output:
-                    best_move = output
+        pvs = {}  # Key: multipv_id, Value: info_dict
+
+        q = self._line_queue
+        if q is None:
+            return lines, best_move, []
+
+        deadline = time.time() + max(0.0, timeout)
+
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                output = q.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
+                if self._eof_event.is_set():
                     break
-        
+                continue
+            if output is None:  # EOF：引擎进程已退出
+                logger.warning("读取引擎输出时遇到 EOF（引擎进程已退出）")
+                break
+            if not output:
+                continue
+            lines.append(output)
+            if output.startswith('info') and ' multipv ' in output and ' pv ' in output:
+                # 解析 info 行
+                try:
+                    parts = output.split()
+
+                    # 提取 multipv ID
+                    multipv_idx = -1
+                    if 'multipv' in parts:
+                        multipv_idx = int(parts[parts.index('multipv') + 1])
+
+                    # 提取 pv 字符串 (从 pv 之后所有内容)
+                    pv_str = ""
+                    if 'pv' in parts:
+                        pv_start = parts.index('pv') + 1
+                        pv_str = " ".join(parts[pv_start:])
+
+                    # 存入字典 (后续的更新会覆盖前面的，保证保留同一 depth 最新的)
+                    if multipv_idx != -1:
+                        pvs[multipv_idx] = {'multipv': multipv_idx, 'pv_str': pv_str}
+
+                except Exception:
+                    pass
+
+            if "bestmove" in output:
+                best_move = output
+                break
+
         # 将 pvs 字典转为按 multipv 排序的列表
         sorted_pvs = [pvs[k] for k in sorted(pvs.keys())]
-        
+
         return lines, best_move, sorted_pvs
-    
+
     def __enter__(self):
         """上下文管理器入口"""
         self.start()
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         """上下文管理器出口"""
         self.quit()
-    
+
     def __del__(self):
         """析构函数，确保资源被正确释放"""
-        self.quit()
+        try:
+            self.quit()
+        except Exception:
+            pass
 
 
 
