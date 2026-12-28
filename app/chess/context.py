@@ -627,3 +627,45 @@ def reset_app_restart_state_for_tests() -> None:
         _app_restart_state["requested"] = False
         _app_restart_state["reason"] = ""
         _app_restart_state["last_ts"] = 0.0
+
+
+# ---------- 与重启看门狗（app/tools/restart_watchdog.py）的握手文件 ----------
+#
+# 进程被"污染"后自己 spawn 子进程会秒退（exit 5），所以重启不能靠助手自己 Popen；
+# 改为写一个信号文件，由助手启动时预先拉起的独立看门狗进程来拉起新助手。
+
+RESTART_REQUEST_FILENAME = "restart_request.txt"
+
+
+def restart_request_path() -> str:
+    """重启信号文件路径（与 restart_watchdog.default_request_path 一致）。"""
+    try:
+        return utils.app_data_path(RESTART_REQUEST_FILENAME)
+    except Exception:
+        return ""
+
+
+def write_restart_request(reason: str) -> bool:
+    """写"请重启助手"信号文件。只做文件 I/O，不 spawn 子进程。"""
+    path = restart_request_path()
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(str(reason or "自动重启"))
+        return True
+    except Exception:
+        return False
+
+
+def clear_restart_request() -> None:
+    """启动时清掉上次遗留的信号文件，避免误判。"""
+    path = restart_request_path()
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass

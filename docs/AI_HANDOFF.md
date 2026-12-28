@@ -84,16 +84,16 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | 文件 | 职责 | 关键入口 / 锚点 |
 |---|---|---|
 | `main.py` | 程序入口；单实例锁（`acquire_instance_lock`，重复启动弹窗退出）、`cv2.setNumThreads(2)`、引擎文件复制、`[startup]` 计时日志、全局线程异常钩子、Qt 启动 | `main()`（约 130 行） |
-| `ui/main_window.py` | 主窗口（约 1500 行）：全部控件、菜单、线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、手动定位器 `ManualPositioner` | `MainWindow.__init__`（29）、`on_start/on_stop`（459/471）、`check_queue`（553）、`_auto_restart(reason)`（943）、`_restore/_save_window_state`、`moveEvent`、`on_exit/closeEvent` |
+| `ui/main_window.py` | 主窗口（约 1560 行）：全部控件、菜单、线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`，启动即拉起 `restart_watchdog.py --pid <pid>`）、手动定位器 `ManualPositioner` | `MainWindow.__init__`（29）、`on_start/on_stop`（459/471）、`check_queue`（555）、`_schedule_auto_restart`（944）、`_start_watchdog`（955）、`_auto_restart(reason)`（985）、`_restore/_save_window_state`、`moveEvent`、`on_exit/closeEvent` |
 | `ui/board_display.py` | 助手自己的棋盘绘制（棋子、箭头、动画、皮肤底图切换）；`paintEvent` 在 132 行附近 | `BoardDisplay` |
-| `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求函数 |
+| `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却）与**看门狗信号文件**（`restart_request_path` / `write_restart_request` / `clear_restart_request`，`RESTART_REQUEST_FILENAME = restart_request.txt`） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求/信号文件函数 |
 | `chess/board_locator.py` | **最复杂模块（约 1700 行，81 KB）**：窗口查找（Win32/macOS）、DPI 换算、棋盘区域定位、格线/圆盘/Hough 检测、实时区域解析、窗口移动监控 | `find_game_window`（约 250）、`find_window_by_title_windows`（197）、`resolve_current_board_region`（1025）、`_detect_jj_grid`（1071）、`_detect_grid_hough`（1355）、`monitor_window_movement`（1560 附近）、初始定位写 `regions`（993） |
 | `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布，`map_grid_centers`）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理（cv2 掩码 + 1/4 缩略中值背景）、整图奶油色掩码 `_cream_mask` 复用 | `recognize_piece_from_grid`（约 120–430）、`map_grid_centers`、`_cream_mask` / `_disc_center` / `_snap_edge_center`、`_mask_hint_overlay` |
 | `chess/piece_recognizer.py` | ONNX Runtime 封装（16 类，80×80 输入）；**线程限流与关闭自旋的修复点** | `ChessPieceRecognizer.__init__`（8，SessionOptions 在 28–37）、`recognize_batch`（108） |
 | `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发 | `start_process_worker`、`process_worker`（694）、`_process_image`（98）、`_recognize_pieces`（142）、`result_sort_worker`（712）、`result_handler_worker`（734） |
 | `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程、手动刷新（硬重置） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183）、`manually_capture_once`（258） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
-| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_maybe_request_app_restart`、`resolve_go_command`、`get_bestmove`、裸局面重试 |
+| `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 限时；movetime 1–60 s）、`describe_engine_budget`（UI tooltip）、FEN/着法解析、bestmove 回调、**`_position` 永远忽略 moves 只发裸 FEN**（根除非法着法致引擎 `CRITICAL ERROR: Illegal move` 退出）、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_position`、`_maybe_request_app_restart`、`resolve_go_command`、`get_bestmove` |
 | `chess/history.py` | 走子历史与 FEN 锚点（中断恢复） | `MoveHistory` |
 | `chess/hash_checker.py` | 稳定帧/dHash 过滤（连续模式每帧入队，主要用于重试/手动路径） | `filter_stable_frame` |
 | `chess/marker_detector.py` | 棋盘标记点（`.` 提示点等）检测 | — |
@@ -102,7 +102,8 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | `chess/message.py` / `message_bus.py` | 跨线程消息类型与发布订阅 | `MessageType` |
 | `tools/utils.py` | 路径解析（`resource_path` / `app_data_path` / `app_cache_path`）、图像哈希（`compute_image_hash`：numpy 输入走 cv2 快速 dHash，PIL 输入走 imagehash）、numpy 类型转换、绘图工具 | 路径函数 9–155 行 |
 | `tools/single_instance.py` | 单实例锁：Windows 命名 mutex（进程退出/崩溃自动释放），其它平台临时锁文件；`SingleInstanceLock`、`acquire_instance_lock` / `release_instance_lock`、`show_already_running_message` | `SingleInstanceLock.acquire/release` |
-| `tests/` | 纯逻辑单元测试（unittest，47 项，离线）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁、**自愈重启请求与冷却** | `python -m unittest discover -s tests -t . -v` |
+| `tools/restart_watchdog.py` | 独立看门狗进程（新增）：0.4 s 轮询 `restart_request.txt`；收到请求 → 等旧助手退出（最多 8 s，超时强杀）→ 删请求 → `spawn_new_app`（venv `pythonw`/`python` 交替、最多 4 次、每次观察 1.5 s，输出写 `logs/app_spawn.log`）→ 退出；无请求且助手消失即退出。日志 `%APPDATA%\ChessHelper\logs\watchdog.log` | `run_watchdog`、`spawn_new_app`、`_spawn_once`、`_python_candidates`、`is_process_alive/terminate_process` |
+| `tests/` | 纯逻辑单元测试（unittest，**59 项**，离线 <1 s）：坐标映射、奶油色掩码/圆盘中心、哈希、引擎预算、配置合并、checker 合法走子、FEN 校验、单实例锁、**自愈重启请求与冷却、看门狗循环/拉起重试、`_position` 忽略 moves** | `python -m unittest discover -s tests -t . -v` |
 | `.github/workflows/ci.yml` | GitHub Actions：Windows runner 上 py_compile + 单元测试（仅装测试所需轻量依赖） | — |
 | `tools/log_config.py` / `log_viewer.py` | 日志器封装 / 日志查看 UI | — |
 | `themes/` | `dark.qss` / `light.qss` / `theme_manager.py` | — |
@@ -198,7 +199,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 4.7 验证自动重启（慎用，会真的换进程）
 
-把 `app/json/game_config.json` 的 `auto_restart_minutes` 临时改成 `0.4`（24 秒），重启助手；日志/标准输出应出现「定时清理重启：已拉起新进程，旧进程退出」，新进程 PID 变化。验证后改回 `30`。`<=0` 为关闭。
+把 `app/json/game_config.json` 的 `auto_restart_minutes` 临时改成 `0.4`（24 秒），重启助手；标准输出应出现「自动重启(定时清理)：已通知看门狗拉起新进程，旧进程退出」，`%APPDATA%\ChessHelper\logs\watchdog.log` 出现 `spawned app alive: pid=…` 与 `watchdog exit: restarted (pid=…)`，新进程 PID 变化且 `chess_helper_*.log` 有新的 `[startup] 单实例锁已获取`、引擎 `start attempt 1`。验证后改回 `30`。`<=0` 为关闭。
+
+也可手动触发：`Set-Content "$env:APPDATA\ChessHelper\restart_request.txt" "手动测试"`（看门狗最多等旧进程 8 s 后强杀再拉起；**注意**：若助手是从 WorkBuddy 工具命令启动的，命令结束后看门狗 spawn 会全部 `exit=5`，见 §6.3.2；手工验证请用用户桌面启动的实例，或在同一条工具命令里完成启动+触发）。
 
 ---
 
@@ -303,7 +306,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - `quit()` 统一走 `_cleanup_process_locked`；`__del__` 包 try/except。
 - **诊断补强**：`app/tools/log_config.py` 的 `ENABLED_MODULES` 加入 `"app.chess.engine"`，引擎的启动/重启/EOF 日志才会进 `gui_*.err.log`（此前被 loguru filter 静默过滤，完全看不到）。
 - **验证**：独立脚本 `get_bestmove` 8.00 s 出着（当时预算）；带非法 `moves="a3e3"` 调用自动重启 + 裸 FEN 重试 8.65 s 返回 `b6b1`；之后普通调用正常且进程存活；实局重启后助手界面显示「推荐走法：车9平8」、参数框 `20`，日志无 ERROR；38 项 unittest 通过。
-- **遗留（已于 §6.3 处理）**：`start()` 偶发首次抛 `exit code=5`（引擎进程刚起即退，stderr 为空，重试即好）。
+- **遗留（已于 §6.3/§6.3.2 处理）**：`start()` 偶发首次抛 `exit code=5`（引擎进程刚起即退，stderr 为空，重试即好）；该现象 23:40 查明为工具沙盒假象（见 §6.3.2）。
 
 ### 6.3 2026-12-28 23:00 响应速度与引擎启动自愈
 
@@ -336,6 +339,26 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - `main_window.py`：`check_queue()`（100 ms 定时器）发现请求 → `_auto_restart(reason)`（释放单实例锁 → detached 拉起新进程 → `on_exit()` 关旧进程）；新进程自动检测窗口并重新开始分析。`_auto_restart` 增加 `reason` 参数（默认「定时清理」）。
 - 测试：`tests/test_app_restart.py`（9 项：请求/消费一次、幂等、进程内与跨进程冷却、触发阈值/未成功过/exe 缺失不触发）；`unittest` 共 **47 项通过**。
 - 现场状态：23:16 重启的实例（`gui_20261228j.log`，PID 1176）已正常出着；下局起新代码生效后遇到同类故障会在数秒内自动重启恢复，日志关键字「请求自动重启助手进程」「引擎无法恢复（…），自动重启助手」「自动重启(…)：已拉起新进程」。
+- **23:40 修正**：上面说的「本进程 spawn 任何子进程 exit=5」并非运行期状态问题，而是**从 WorkBuddy 工具命令启动的进程树的沙盒限制**（命令结束后该进程树再 spawn 子进程一律 ACCESS_DENIED=5），详见 §6.3.2。引擎真正的崩溃诱因是 `_position` 把非法历史着法发给 Pikafish，已在 §6.3.2 根除。
+
+### 6.3.2 2026-12-28 23:40 根因确认：裸 FEN 防引擎崩溃 + 看门狗进程 +「exit=5 是工具沙盒假象」
+
+**真正的引擎崩溃诱因（已根除）**
+- 旧 `_position` 每步都发 `position fen <FEN> moves <历史着法...>`；识别抖动时历史着法常含非法着法，Pikafish 打印 `CRITICAL ERROR: ... Illegal move: xxx` 后 `exit(1)`（引擎一崩又撞上旧的读循环空转 35 s 锁死，§6.3 已修读线程/队列）。
+- 修复：`engine._position()` **永远忽略 `moves` 参数**，只发裸 `position fen <FEN>`（或 `position startpos`）；`get_bestmove` 删掉旧的「silent + move list」分支，引擎中途死亡时重启后以裸 FEN 重试一次。裸局面少了重复局面/步数上下文，对「这一步怎么走」的推荐无实质影响。测试：`tests/test_watchdog.py::PositionCommandTests`（2 项）。
+
+**「子进程秒退 exit=5」的真相：WorkBuddy 工具沙盒的产物，不是用户环境的问题**
+- 实测（23:35–23:40）：**同一命令内**启动助手 + 写 `restart_request.txt` → 看门狗拉起新助手 1 次成功（`spawned app alive`）；该命令一结束再写请求 → 看门狗 spawn 任何解释器（venv `pythonw.exe` / `python.exe` 交替 4 次）全部 `exit=5`（= Windows `ERROR_ACCESS_DENIED`）、1.5 s 内、零输出；而在**新命令**（新沙盒会话）里直接 Popen 同类命令 21/21 成功。
+- 历史佐证：`~/Library/Logs/chess-helper-app/` 12-10 ~ 12-26 全部日志 + 官方 `chess_helper_20261228.log` 里 `exit code=5` **0 次**；约 150 次全部出在今天从工具会话启动的实例（`gui_20261228c..k.err.log`）。即：WorkBuddy Bash/PowerShell 工具每次命令跑在独立沙盒作业里，**命令结束后同一进程树再 spawn 任何子进程都被拒**（父进程本身还活着，但已不能创建子进程——引擎、看门狗、python 皆然）。用户从桌面 `象棋助手.lnk` / `启动助手.bat` 启动的实例不受影响。
+- **约定**：用工具启动助手做验证可以（命令结束前一切正常）；**留给用户用的实例必须由用户自己双击桌面图标启动**。`restart_watchdog.py` 的 4 次重试救不了这种情况（整棵树的 spawn 权限已被收回）。
+
+**看门狗进程（`app/tools/restart_watchdog.py`，新增）**
+- `MainWindow.__init__` 调 `_start_watchdog()`：清 `restart_request.txt` 后 detached 启动 `pythonw.exe -u app/tools/restart_watchdog.py --pid <本进程 pid>`（`--root` / `--request` 可选，默认仓库根 / `%APPDATA%\ChessHelper\restart_request.txt`）。
+- 重启协议（只走文件系统，不依赖助手自己 spawn）：`MainWindow._auto_restart(reason)` → `release_instance_lock()` → `write_restart_request(reason)` → `on_exit()`；看门狗 0.4 s 轮询：请求文件出现 → 最多等 8 s 旧进程退出 → 未退则 `TerminateProcess` → 删请求文件 → `spawn_new_app(root)` → 退出；无请求且旧进程消失 → 直接退出（用户主动关闭不复活）。
+- `spawn_new_app`：`_python_candidates` 交替 venv `pythonw.exe` / `python.exe`；子进程 stdout/stderr 追加写 `%APPDATA%\ChessHelper\logs\app_spawn.log`（pythonw 下启动期 traceback 才看得到）；拉起后观察 `SPAWN_VERIFY_SEC=1.5 s`，写 `spawned app alive: pid=… exe=… attempt=i` 或 `spawned app exited early: pid=… exit=… attempt=i/4`；提前退出则隔 0.8 s 重试，最多 `SPAWN_ATTEMPTS=4` 次，全失败写 `spawn failed after 4 attempts`。看门狗自身日志 `%APPDATA%\ChessHelper\logs\watchdog.log`（`watchdog exit: restarted (pid=…)` / `idle_exit` / `watchdog error: …`）。
+- 兜底：`_watchdog_proc` 已退出或写请求失败时，`_auto_restart` 退回旧的自 Popen 路径；失败则重新拿回单实例锁并打印原因。
+- 测试：`tests/test_watchdog.py`（看门狗 5 项 + 拉起重试 4 项 + `_position` 2 项）+ `tests/test_app_restart.py`（10 项）；`unittest` 共 **59 项通过**。
+- 端到端验证（工具会话内）：启动助手 → 写请求 → `watchdog.log` 出现 `spawned app alive: pid=15788`、`watchdog exit: restarted` → 新实例日志 `[startup] 单实例锁已获取`、`start attempt 1`、`Analysis Done`。**交付用户的实例目前不在运行（工具启动无法持久），请用户双击桌面「象棋助手」启动。**
 
 ---
 
@@ -352,7 +375,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 9. **DEBUG 不可见**：大量诊断是 `print`，不进日志文件；必须用重定向方式启动才能看到 `[continuous] region=`、`[DEBUG_GRID]`、`定时清理重启` 等。
 10. **引擎参数语义**：depth 模式实际被换算成 2–8 s 时间预算（§6.3，depth 20 = 3 s），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
 11. **自动重启的调试干扰**：30 分钟后进程会被替换；长时间 py-spy/复现实验时先把 `auto_restart_minutes` 设 0。自动重启的新进程没有重定向 stdout（detached），其 print 不落 `gui_out.log`。
-12. **长期运行进程内引擎“秒退”（exit code=5）**：见 §6.3.1。长时间运行 + 引擎崩溃/非法局面风暴后，本进程再拉 Pikafish 会在 ~0.1 s 内退出（exit 5、无 stdout/stderr、1 线程 2–4 MB），新进程正常，根因未定位。已加自愈：连续 2 次 `start()` 完整失败（且本进程曾成功启动过、exe 存在）→ 自动重启助手（60 s 冷却）。日志出现「请求自动重启助手进程」「引擎无法恢复（…），自动重启助手」即为该机制生效。现场诊断：`Get-Process pikafish` 看存活时间/线程/WS，`gui_*.err.log` 搜 `exit code=5`、`start attempt`。
+12. **引擎/子进程「秒退」（exit code=5）**：2026-12-28 23:40 查明为 **WorkBuddy 工具沙盒假象**（§6.3.2）：从工具命令启动的进程树在命令结束后 spawn 任何子进程都 `exit=5`（ACCESS_DENIED）；用户桌面启动的实例历史 0 次、不受影响。**留给用户用的实例必须让用户双击桌面图标启动**。代码侧仍保留三层防护：`_position` 只发裸 FEN（根除非法着法崩溃）、`start()` 3 次重试、`_maybe_request_app_restart` 连续 2 次失败（且曾成功过）→ 看门狗重启助手（60 s 冷却，§6.3.2）。日志关键字：「请求自动重启助手进程」「引擎无法恢复（…），自动重启助手」「自动重启(…)：已通知看门狗」「`watchdog.log` spawned app alive/exited early/exit=5」。
 12. **共享 conda 环境**：`.venv` 的 base 是 `D:\miniconda\envs\myenv`；不要卸载/升级该环境里的包，也不要删除它。依赖安装优先装进 `.venv`（`.\.venv\Scripts\python.exe -m pip install ...`）。
 13. **网络/GitHub**：2026-12-26 00:0x 实测 `git ls-remote` 首次耗时约 1–2 分钟但成功（直连，未配置 git 代理；本机有 v2rayN 监听 127.0.0.1:10808，**不要替用户改 v2rayN**）。push 若长时间无响应，先让用户确认代理/网络，最多重试 1–2 次；不要反复强杀 git 进程。
 14. **仓库体积**：`.git` 约 146 MB（历史中含较大二进制对象），`.venv` 约 1.4 GB、`retrain/` 约 117 MB、`app/Pikafish` 约 55 MB，均不入库；clone 后需自备引擎（CONFIG §6）。

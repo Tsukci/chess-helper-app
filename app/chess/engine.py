@@ -442,17 +442,18 @@ class ChessEngine:
         self._wait_for_response('readyok', timeout=3)
     
     def _position(self, fen_string: str, use_startpos: bool = True, moves: Optional[str] = None):
-        """
-        发送position命令
+        """发送 position 命令。
+
+        注意：**故意忽略 moves 参数，永远只发送裸局面**。
+        Pikafish 对「与 FEN 不匹配的非法着法序列」会打印 CRITICAL ERROR: Illegal move
+        并直接退出（exit code 1）；识别抖动时历史着法常含非法着法，曾反复触发崩溃，
+        而崩溃又会触发本进程"子进程秒退"的异常状态（见 docs/AI_HANDOFF.md §6.3.1 / §6.3.2）。
+        引擎仅凭 FEN + 行棋方就能给出正确的推荐着法，丢失重复局面/50 步等历史信息可忽略。
         """
         if use_startpos:
             cmd = "position startpos"
-            if moves:
-                cmd += f" moves {moves}"
         else:
             cmd = f"position fen {fen_string}"
-            if moves:
-                cmd += f" moves {moves}"
         self._send_command(cmd)
 
     def _go(self, param: str, value: str) -> Tuple[List[str], str, List[dict]]:
@@ -510,26 +511,19 @@ class ChessEngine:
             if is_newgame:
                 self.new_game()
 
-            self._position(fen_string, use_startpos=use_startpos, moves=moves)
+            # 只发裸 FEN（_position 已忽略 moves），避免非法历史着法让 Pikafish 崩溃
+            self._position(fen_string, use_startpos=use_startpos, moves=None)
             lines, best_move, pvs = self._go(param, value)
 
-            # Pikafish 对「与局面不匹配的非法着法序列」会直接打印 CRITICAL ERROR 并退出；
-            # 引擎在分析中消失时：重启，并改用不含 moves 的裸局面重试一次。
+            # 引擎在分析中意外退出（极端局面/内部错误等）：重启后重试一次
             engine_died = self._eof_event.is_set() or self.process is None or self.process.poll() is not None
             if engine_died and not best_move:
-                logger.warning("引擎在分析中退出（多为历史着法与当前局面不匹配），重启后改用裸局面重试")
+                logger.warning("引擎在分析中意外退出，重启后重试一次")
                 if self._ensure_alive():
                     if is_newgame:
                         self.new_game()
                     self._position(fen_string, use_startpos=use_startpos, moves=None)
                     lines, best_move, pvs = self._go(param, value)
-
-            # 历史着法与 FEN 坐标系不一致时 Pikafish 会静默挂死（无任何输出）；
-            # 退化为裸局面重试一次，保证仍能给出推荐着法。
-            if not lines and moves and not engine_died:
-                logger.warning("Engine silent with move list; retrying without moves")
-                self._position(fen_string, use_startpos=use_startpos, moves=None)
-                lines, best_move, pvs = self._go(param, value)
 
             # 恢复 MultiPV 为 1 (以免影响后续正常思考)
             if multipv > 1:

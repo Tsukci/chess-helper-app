@@ -60,6 +60,21 @@ class AppRestartRequestTests(unittest.TestCase):
         self.assertTrue(request_app_restart("冷却期外"))
         self.assertEqual(consume_app_restart_request(), "冷却期外")
 
+    def test_write_and_clear_restart_request(self):
+        path = os.path.join(self._tmp.name, "restart_request.txt")
+        orig = context_mod.restart_request_path
+        context_mod.restart_request_path = lambda: path
+        try:
+            self.assertTrue(context_mod.write_restart_request("原因A"))
+            self.assertTrue(os.path.exists(path))
+            with open(path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "原因A")
+            context_mod.clear_restart_request()
+            self.assertFalse(os.path.exists(path))
+            context_mod.clear_restart_request()  # 幂等：文件不存在也不报错
+        finally:
+            context_mod.restart_request_path = orig
+
 
 class EngineRestartTriggerTests(unittest.TestCase):
     def setUp(self):

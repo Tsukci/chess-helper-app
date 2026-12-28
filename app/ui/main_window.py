@@ -17,7 +17,7 @@ from app.chess.checker import PositionChecker
 from app.chess.history import MoveHistory
 from app.chess.message import Message, MessageType
 from app.chess.message_bus import message_bus
-from app.chess.context import context, consume_app_restart_request
+from app.chess.context import context, consume_app_restart_request, write_restart_request, clear_restart_request
 from app.ui.board_display import BoardDisplay
 from app.chess.processor import ChessProcess
 from app.themes.theme_manager import ThemeManager
@@ -115,6 +115,8 @@ class MainWindow(QMainWindow):
         self._auto_restart_timer.setSingleShot(True)
         self._auto_restart_timer.timeout.connect(self._auto_restart)
         self._schedule_auto_restart()
+        # 独立看门狗：自动重启时由它拉起新助手（本进程可能已无法 spawn 子进程，见 §6.3.1）
+        self._watchdog_proc = self._start_watchdog()
         
         # 连接信号与槽
         self.resume_polling_signal.connect(lambda: self.check_platform_change(notify_always=False, schedule_next=True))
@@ -950,11 +952,59 @@ class MainWindow(QMainWindow):
             self._auto_restart_timer.start(max(1000, int(minutes * 60 * 1000)))
             print(f"定时清理重启: {minutes:g} 分钟后自动重启", flush=True)
 
+    def _start_watchdog(self):
+        """拉起独立的看门狗进程（app/tools/restart_watchdog.py）。
+
+        看门狗在助手正常启动时创建，重启时负责 spawn 新助手：当助手进程进入
+        「子进程秒退（exit code=5）」状态后，自己 Popen 任何子进程都会立刻死掉，
+        只有独立进程才能可靠地拉起新助手（见 docs/AI_HANDOFF.md §6.3.1）。
+        """
+        try:
+            clear_restart_request()  # 清掉上次遗留的信号文件
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            script = os.path.join(root, "app", "tools", "restart_watchdog.py")
+            if not os.path.exists(script):
+                return None
+            scripts_dir = os.path.join(root, ".venv", "Scripts")
+            python_exe = os.path.join(scripts_dir, "pythonw.exe")
+            if not os.path.exists(python_exe):
+                python_exe = os.path.join(scripts_dir, "python.exe")
+            if not os.path.exists(python_exe):
+                python_exe = sys.executable
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            proc = subprocess.Popen(
+                [python_exe, "-u", script, "--pid", str(os.getpid())],
+                cwd=root, creationflags=flags, close_fds=True,
+            )
+            print(f"看门狗已启动 pid={proc.pid}", flush=True)
+            return proc
+        except Exception as e:
+            print(f"看门狗启动失败: {e}", flush=True)
+            return None
+
     def _auto_restart(self, reason: str = "定时清理"):
-        """拉起一个新进程，再让当前进程正常退出（定时清理 / 引擎不可恢复自愈共用）。"""
+        """拉起一个新进程，再让当前进程正常退出（定时清理 / 引擎不可恢复自愈共用）。
+
+        首选通过看门狗进程重启：当本进程进入「子进程秒退」状态后（见 §6.3.1），
+        自己 Popen 的任何子进程都会瞬间死掉（exit code=5），只有独立的看门狗
+        才能成功拉起新助手；看门狗不在时退回自己 Popen。
+        """
         from app.tools.single_instance import release_instance_lock, acquire_instance_lock
         # 单实例锁：新进程启动时也会抢同一把锁，必须先释放；若拉起失败再抢回来
         release_instance_lock()
+
+        # 1) 看门狗路径：只写信号文件，由独立进程拉起新助手（坏进程状态下也能用）
+        try:
+            watchdog = getattr(self, "_watchdog_proc", None)
+            watchdog_alive = watchdog is not None and watchdog.poll() is None
+        except Exception:
+            watchdog_alive = False
+        if watchdog_alive and write_restart_request(reason):
+            print(f"自动重启({reason})：已通知看门狗拉起新进程，旧进程退出", flush=True)
+            self.on_exit()
+            return
+
+        # 2) 兜底：自己 Popen（看门狗未运行或写信号失败时）
         try:
             script = os.path.abspath(sys.argv[0])
             root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
