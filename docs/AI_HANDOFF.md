@@ -586,6 +586,19 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ---
 
+### 6.12 2026-12-29 11:55–12:05：排位赛升段「段位提升」整屏页卡住 4 分钟（提交 `5463785`）
+
+1. **现象**：11:36:21 与 11:59:06 两次赢棋结算后，画面变成「段位提升」整屏页（金色徽章 + 总对局数/胜率，只有左下角一个返回箭头），**没有「再来一局」按钮**；`auto_rematch` 每 10 s 只报「未发现按钮」，处理器卡在「保持结算画面状态」，各卡约 4 分钟。11:40 由用户手动返回、12:00 由我点左下角箭头 (1767,1377) 才恢复；点返回后回到普通结算屏（含「再来一局」(2072,1309)），自动续局立即命中（12:00:43，0.98）→ 12:00:50 开新局（执黑）。
+2. **修复（`5463785`）**：`app/chess/auto_rematch.py`
+   - 新增模板 `app/images/ranked_promotion.png`（450×150，「段位提升」标题条；实局验证：段位提升页 1.00，其他画面 ≤0.57）。
+   - `tick` 每轮同时匹配（`PROMO_MATCH_THRESHOLD=0.80`）；连续出现 `PROMO_CONFIRM_SEC=1.0 s` 后点击「模板中心 + `PROMO_CLICK_OFFSET=(-308, 1152)`（× scale）」（748 宽窗口 → 屏幕 (1767,1377)，已实点验证）；`PROMO_CLICK_COOLDOWN_SEC=5.0`；点后 `_next_click_at=0`，回到结算屏时立即允许点「再来一局」。段位提升页在时不会去点不存在的「再来一局」；模板缺失时退化原逻辑。
+   - 状态 `_promo_seen_since` / `_promo_next_click_at`，`_reset_locked` 清零；日志 `自动续局: 发现「段位提升」页面（升段结算），准备点击左下角返回`、`自动续局: 已点击「段位提升」返回按钮 位置=(px,py) 匹配度=0.xx`。
+   - 测试 `tests/test_auto_rematch.py` +3（返回箭头→回结算屏→再来一局全流程、段位页只点一次返回不误点再来一局、模板缺失退化）→ 自动续局 23 项，**全套 180 项 OK**。
+3. **实局**：12:04:26 起 run14（工具后台启动，含新代码）接管进行中的对局，12:04:48 自动走子 g0g1 第 1 次尝试命中。
+4. 注：用户 12:01 先说「胜率控制在合理区间，100% 太高了」，随即改口「算了，你不要管胜率问题」——**未做胜率控制**；以后若要做，可在「某局是否放水」层面加开关再实现。
+
+---
+
 ## 7. 已知问题、限制与坑（按优先级）
 
 1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
@@ -680,7 +693,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **177 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 20 项、兵卒位置校验 2 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **180 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 23 项、兵卒位置校验 2 项）；FEN 校验、配置合并等也覆盖。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -775,6 +788,15 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   - `110d5f1` feat(auto-rematch): close ranked 'quick upgrade' popup before clicking rematch again（§6.11-2/3）
 - 新增/修改：`app/chess/auto_rematch.py`（弹窗模板匹配 + 点 X；`_popup_seen_since`/`_popup_next_click_at`；关弹窗后立即允许点再来一局）、`app/images/ranked_upgrade_popup.png`（新，526×63）、`tests/test_auto_rematch.py`（+3 → 20 项）、`docs/AI_HANDOFF.md`。
 - 验证：`unittest` **177 项 OK**；`py_compile` 通过；run13（11:03 起，工具后台启动）排位赛 10 分钟场实测 6 次结算全部自动续局成功；「快速升级」弹窗关闭坐标 (2348,586) 于 11:01 实点验证。
+- 要推时按 12-26 记录的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
+
+### 2026-12-29 中午 12:00–12:05：排位赛升段「段位提升」页点返回（本地提交，**未推送**）
+
+- 本地 `main` 领先 `origin/main` 25 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
+  - `docs: record ranked promotion screen dismissal`（§6.12、§10、§11）
+  - `5463785` feat(auto-rematch): leave ranked promotion screen by clicking the back arrow before rematching（§6.12-2）
+- 新增/修改：`app/chess/auto_rematch.py`（promo 模板匹配 + 点左下角返回）、`app/images/ranked_promotion.png`（新，450×150）、`tests/test_auto_rematch.py`（+3 → 23 项）。
+- 验证：`unittest` **180 项 OK**；`py_compile` 通过；实点返回箭头 (1767,1377) 回到普通结算屏 → 自动续局 12:00:43 命中（0.98）→ 12:00:50 新局；run14 12:04:48 自动走子命中。
 - 要推时按 12-26 记录的 SOCKS5 单命令方式，并把本段改为已推送 + SHA。
 
 ---
