@@ -9,13 +9,22 @@ from app.chess.auto_rematch import RematchController, locate_rematch_button
 from app.tools.utils import resource_path
 
 TEMPLATE_PATH = resource_path("images", "rematch_button.png")
+POPUP_TEMPLATE_PATH = resource_path("images", "ranked_upgrade_popup.png")
 REGION = {"left": 100, "top": 50, "width": 748, "height": 1362}
+POPUP_POS = (107, 482)      # 弹窗模板在 748 宽窗口截图中的左上角（取自 2026-12-29 实局）
+POPUP_CLOSE_OFFSET = (283.0, -12.5)
 BLANK = None
 
 
 def load_template():
     img = cv2.imread(TEMPLATE_PATH, cv2.IMREAD_COLOR)
     assert img is not None, TEMPLATE_PATH
+    return img
+
+
+def load_popup_template():
+    img = cv2.imread(POPUP_TEMPLATE_PATH, cv2.IMREAD_COLOR)
+    assert img is not None, POPUP_TEMPLATE_PATH
     return img
 
 
@@ -27,6 +36,16 @@ def make_shot(template_bgr, pos=(226, 1130), size=(748, 1362), bg=(40, 30, 70), 
     x, y = pos
     h, w = tpl.shape[:2]
     canvas[y:y + h, x:x + w] = tpl
+    return canvas
+
+
+def make_shot_with_popup(rematch_bgr, popup_bgr, rematch_pos=(226, 1130),
+                         popup_pos=POPUP_POS, size=(748, 1362)):
+    """结算画面上同时有「再来一局」与排位赛「快速升级」弹窗。"""
+    canvas = make_shot(rematch_bgr, pos=rematch_pos, size=size)
+    x, y = popup_pos
+    h, w = popup_bgr.shape[:2]
+    canvas[y:y + h, x:x + w] = popup_bgr
     return canvas
 
 
@@ -138,7 +157,7 @@ class TestRematchController(unittest.TestCase):
         cls.template = load_template()
 
     def _make(self, *, shot=None, clicker=None, api=None, enabled=True, active=True,
-              clock=None, window=None):
+              clock=None, window=None, popup_template_path=None):
         self.clock = clock or FakeClock()
         self.clicker = clicker if clicker is not None else FakeClicker()
         self.api = api if api is not None else FakeApi()
@@ -154,6 +173,8 @@ class TestRematchController(unittest.TestCase):
             game_titles_provider=lambda: ["JJ象棋"],
             shot_fn=lambda region: self.shot,
             template_path=TEMPLATE_PATH,
+            popup_template_path=(POPUP_TEMPLATE_PATH if popup_template_path is None
+                                 else popup_template_path),
             clicker_factory=lambda: self.clicker,
             input_api=self.api,
             notify=self.notified.append,
@@ -356,8 +377,59 @@ class TestRematchController(unittest.TestCase):
         self.assertEqual(self.clicker.presses, 0)
         self.assertFalse(c.button_visible)
 
+    def test_popup_close_clicked_before_rematch_then_rematch_works(self):
+        """排位赛「快速升级」弹窗：先点右上角关闭（X），关掉后立即点「再来一局」。"""
+        popup_tpl = load_popup_template()
+        c = self._make(shot=make_shot_with_popup(self.template, popup_tpl))
+        self.assertIsNone(c.tick())             # 弹窗刚出现：确认中，不点
+        self.assertEqual(self.clicker.presses, 0)
+        self.clock.t += 1.0                     # 超过 POPUP_CONFIRM_SEC(0.8s)
+        result = c.tick()
+        self.assertIsNotNone(result)
+        pw, ph = popup_tpl.shape[1], popup_tpl.shape[0]
+        expect_x = REGION["left"] + POPUP_POS[0] + pw / 2.0 + POPUP_CLOSE_OFFSET[0]
+        expect_y = REGION["top"] + POPUP_POS[1] + ph / 2.0 + POPUP_CLOSE_OFFSET[1]
+        self.assertAlmostEqual(result[0], expect_x, delta=2)
+        self.assertAlmostEqual(result[1], expect_y, delta=2)
+        self.assertEqual(c.clicks_in_settlement, 0)   # 关弹窗不计入「再来一局」次数
+        # 弹窗关掉后只剩「再来一局」：下一轮立刻点（不受 20s 慢速重试拖累）
+        self.shot = make_shot(self.template)
+        self.clock.t += 1.0
+        result2 = c.tick()
+        self.assertIsNotNone(result2)
+        th, tw = self.template.shape[:2]
+        self.assertAlmostEqual(result2[0], REGION["left"] + 226 + tw // 2, delta=1)
+        self.assertAlmostEqual(result2[1], REGION["top"] + 1130 + th // 2, delta=1)
+        self.assertEqual(c.clicks_in_settlement, 1)
+
+    def test_popup_visible_does_not_click_rematch_under_mask(self):
+        """弹窗在时绝不能去点被遮罩吞掉的「再来一局」。"""
+        popup_tpl = load_popup_template()
+        c = self._make(shot=make_shot_with_popup(self.template, popup_tpl))
+        for _ in range(6):                      # t0+0.5 .. t0+3.0（弹窗关闭冷却 4s 内）
+            self.clock.t += 0.5
+            res = c.tick()
+            if res is not None:
+                # 任何点击都只能是弹窗关闭点，且只在第一次关弹窗后冷却
+                pw, ph = popup_tpl.shape[1], popup_tpl.shape[0]
+                self.assertAlmostEqual(
+                    res[0], REGION["left"] + POPUP_POS[0] + pw / 2.0 + POPUP_CLOSE_OFFSET[0], delta=2
+                )
+        self.assertEqual(c.clicks_in_settlement, 0)
+        self.assertEqual(self.clicker.presses, 1)   # 冷却(4s)内只点一次关闭
+
+    def test_missing_popup_template_still_clicks_rematch(self):
+        """弹窗模板缺失时退化为原行为：只找「再来一局」。"""
+        c = self._make(popup_template_path="no_such_popup_template.png")
+        self.assertIsNone(c.tick())
+        self.clock.t += 2.0
+        self.assertIsNotNone(c.tick())
+        self.assertEqual(self.clicker.presses, 1)
+        self.assertEqual(c.clicks_in_settlement, 1)
+
     def test_real_template_exists(self):
         self.assertTrue(cv2.imread(TEMPLATE_PATH) is not None)
+        self.assertTrue(cv2.imread(POPUP_TEMPLATE_PATH) is not None)
 
 
 if __name__ == "__main__":
