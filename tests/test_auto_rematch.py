@@ -10,9 +10,12 @@ from app.tools.utils import resource_path
 
 TEMPLATE_PATH = resource_path("images", "rematch_button.png")
 POPUP_TEMPLATE_PATH = resource_path("images", "ranked_upgrade_popup.png")
+PROMO_TEMPLATE_PATH = resource_path("images", "ranked_promotion.png")
 REGION = {"left": 100, "top": 50, "width": 748, "height": 1362}
 POPUP_POS = (107, 482)      # 弹窗模板在 748 宽窗口截图中的左上角（取自 2026-12-29 实局）
 POPUP_CLOSE_OFFSET = (283.0, -12.5)
+PROMO_POS = (155, 65)       # 「段位提升」模板在 748 宽窗口截图中的左上角（取自 2026-12-29 实局）
+PROMO_CLICK_OFFSET = (-308.0, 1152.0)
 BLANK = None
 
 
@@ -26,6 +29,21 @@ def load_popup_template():
     img = cv2.imread(POPUP_TEMPLATE_PATH, cv2.IMREAD_COLOR)
     assert img is not None, POPUP_TEMPLATE_PATH
     return img
+
+
+def load_promo_template():
+    img = cv2.imread(PROMO_TEMPLATE_PATH, cv2.IMREAD_COLOR)
+    assert img is not None, PROMO_TEMPLATE_PATH
+    return img
+
+
+def make_promo_shot(promo_bgr, promo_pos=PROMO_POS, size=(748, 1362)):
+    """排位赛升段后的「段位提升」整屏页：没有「再来一局」，只有左下角返回箭头。"""
+    canvas = np.full((size[1], size[0], 3), (120, 90, 60), dtype=np.uint8)
+    x, y = promo_pos
+    h, w = promo_bgr.shape[:2]
+    canvas[y:y + h, x:x + w] = promo_bgr
+    return canvas
 
 
 def make_shot(template_bgr, pos=(226, 1130), size=(748, 1362), bg=(40, 30, 70), scale=1.0):
@@ -157,7 +175,7 @@ class TestRematchController(unittest.TestCase):
         cls.template = load_template()
 
     def _make(self, *, shot=None, clicker=None, api=None, enabled=True, active=True,
-              clock=None, window=None, popup_template_path=None):
+              clock=None, window=None, popup_template_path=None, promo_template_path=None):
         self.clock = clock or FakeClock()
         self.clicker = clicker if clicker is not None else FakeClicker()
         self.api = api if api is not None else FakeApi()
@@ -175,6 +193,8 @@ class TestRematchController(unittest.TestCase):
             template_path=TEMPLATE_PATH,
             popup_template_path=(POPUP_TEMPLATE_PATH if popup_template_path is None
                                  else popup_template_path),
+            promo_template_path=(PROMO_TEMPLATE_PATH if promo_template_path is None
+                                 else promo_template_path),
             clicker_factory=lambda: self.clicker,
             input_api=self.api,
             notify=self.notified.append,
@@ -427,9 +447,60 @@ class TestRematchController(unittest.TestCase):
         self.assertEqual(self.clicker.presses, 1)
         self.assertEqual(c.clicks_in_settlement, 1)
 
+    def test_promotion_screen_back_arrow_clicked_then_rematch_works(self):
+        """排位赛升段「段位提升」整屏页：先点左下角返回箭头，回到普通结算屏后再点「再来一局」。"""
+        promo_tpl = load_promo_template()
+        c = self._make(shot=make_promo_shot(promo_tpl))
+        self.assertIsNone(c.tick())             # 页面刚出现：确认中，不点
+        self.assertEqual(self.clicker.presses, 0)
+        self.clock.t += 1.0                     # 超过 PROMO_CONFIRM_SEC(1.0s)
+        result = c.tick()
+        self.assertIsNotNone(result)
+        ph, pw = promo_tpl.shape[:2]
+        expect_x = REGION["left"] + PROMO_POS[0] + pw / 2.0 + PROMO_CLICK_OFFSET[0]
+        expect_y = REGION["top"] + PROMO_POS[1] + ph / 2.0 + PROMO_CLICK_OFFSET[1]
+        self.assertAlmostEqual(result[0], expect_x, delta=2)
+        self.assertAlmostEqual(result[1], expect_y, delta=2)
+        self.assertEqual(c.clicks_in_settlement, 0)   # 点返回不计入「再来一局」次数
+        # 返回普通结算屏后只剩「再来一局」：确认 2 秒后点击
+        self.shot = make_shot(self.template)
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 按钮首次出现，确认中
+        self.clock.t += 1.0
+        self.assertIsNone(c.tick())             # 只确认了 1.0s
+        self.clock.t += 1.0
+        result2 = c.tick()
+        self.assertIsNotNone(result2)
+        th, tw = self.template.shape[:2]
+        self.assertAlmostEqual(result2[0], REGION["left"] + 226 + tw // 2, delta=1)
+        self.assertAlmostEqual(result2[1], REGION["top"] + 1130 + th // 2, delta=1)
+        self.assertEqual(c.clicks_in_settlement, 1)
+
+    def test_promotion_screen_does_not_trigger_rematch(self):
+        """段位提升页没有「再来一局」，冷却期内只能点一次返回箭头。"""
+        promo_tpl = load_promo_template()
+        c = self._make(shot=make_promo_shot(promo_tpl))
+        clicks = 0
+        for _ in range(6):                      # t0+0.5 .. t0+3.0（返回冷却 5s 内）
+            self.clock.t += 0.5
+            if c.tick() is not None:
+                clicks += 1
+        self.assertEqual(clicks, 1)
+        self.assertEqual(c.clicks_in_settlement, 0)
+
+    def test_missing_promotion_template_still_clicks_rematch(self):
+        """段位提升模板缺失时退化为原行为：只找「再来一局」。"""
+        c = self._make(promo_template_path="no_such_promotion_template.png")
+        self.assertIsNone(c.tick())
+        self.clock.t += 2.0
+        self.assertIsNotNone(c.tick())
+        self.assertEqual(self.clicker.presses, 1)
+        self.assertEqual(c.clicks_in_settlement, 1)
+
     def test_real_template_exists(self):
         self.assertTrue(cv2.imread(TEMPLATE_PATH) is not None)
         self.assertTrue(cv2.imread(POPUP_TEMPLATE_PATH) is not None)
+        self.assertTrue(cv2.imread(PROMO_TEMPLATE_PATH) is not None)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,11 @@
 ``images/ranked_upgrade_popup.png``；识别到该弹窗时优先点它的右上角关闭按钮（X），
 关掉后立刻允许点「再来一局」。弹窗模板缺失时只跳过这一步，不影响原有续局逻辑。
 
+排位赛升段时结算屏会被「段位提升」整屏页面盖住（只有左下角一个返回箭头，没有任何
+「再来一局」按钮；2026-12-29 实局两次卡住 4 分钟才发现）。因此每轮同时匹配
+``images/ranked_promotion.png``（「段位提升」标题条），连续出现 ``PROMO_CONFIRM_SEC``
+后点左下角返回箭头，回到普通结算屏后由「再来一局」逻辑继续。
+
 点击条件（全部满足）：
   1. 自动走子已开启且助手处于运行状态（``enabled_check`` / ``active_check``）；
   2. 按钮连续出现超过 ``CONFIRM_SEC``（画面稳定，不是过渡帧）；
@@ -141,6 +146,11 @@ class RematchController:
     POPUP_MATCH_THRESHOLD = 0.80      # 弹窗模板匹配阈值
     POPUP_CONFIRM_SEC = 0.8           # 弹窗连续出现这么久才点关闭（防止误点过渡帧）
     POPUP_CLICK_COOLDOWN_SEC = 4.0    # 关闭弹窗后冷却
+    PROMO_TEMPLATE_PATH = "images/ranked_promotion.png"  # 排位赛「段位提升」整屏结算模板（标题条）
+    PROMO_CLICK_OFFSET = (-308.0, 1152.0)  # 模板中心 → 左下角返回箭头中心（748 宽窗口）
+    PROMO_MATCH_THRESHOLD = 0.80      # 段位提升模板匹配阈值
+    PROMO_CONFIRM_SEC = 1.0           # 段位提升页连续出现这么久才点返回（防过渡帧）
+    PROMO_CLICK_COOLDOWN_SEC = 5.0    # 点返回后的冷却
     CONFIRM_SEC = 2.0                 # 按钮需连续出现这么久才点击
     CLICK_COOLDOWN_SEC = 10.0         # 点击后冷却：等匹配/开局过渡
     MAX_CLICKS_PER_SETTLEMENT = 4     # 连续快速尝试次数上限
@@ -166,6 +176,7 @@ class RematchController:
         shot_fn: Optional[Callable[[dict], object]] = None,
         template_path: Optional[str] = None,
         popup_template_path: Optional[str] = None,
+        promo_template_path: Optional[str] = None,
         clicker_factory: Optional[Callable[[], object]] = None,
         input_api=None,
         notify: Optional[Callable[[str], None]] = None,
@@ -181,6 +192,9 @@ class RematchController:
         self._popup_template_path = popup_template_path or resource_path(
             "images", "ranked_upgrade_popup.png"
         )
+        self._promo_template_path = promo_template_path or resource_path(
+            "images", "ranked_promotion.png"
+        )
         self._clicker_factory = clicker_factory or PynputClicker
         self._api = input_api if input_api is not None else WindowsInputAPI()
         self._notify = notify
@@ -190,6 +204,7 @@ class RematchController:
         self._lock = threading.RLock()
         self._template = None          # None=未加载；False=加载失败
         self._popup_template = None    # 同上（排位赛「快速升级」弹窗）
+        self._promo_template = None    # 同上（排位赛「段位提升」页面）
         self._clicker = None
         self._seen_since = None        # 按钮连续出现起点（None=当前未看到按钮）
         self._absent_since = None      # 按钮开始消失的时间（None=当前看得到）
@@ -197,6 +212,8 @@ class RematchController:
         self._next_click_at = 0.0
         self._popup_seen_since = None  # 弹窗连续出现起点（None=当前无弹窗）
         self._popup_next_click_at = 0.0
+        self._promo_seen_since = None  # 段位提升页连续出现起点（None=当前无）
+        self._promo_next_click_at = 0.0
         self._epoch = 0                # 每次重置 +1；tick 用它识别 I/O 期间的重置
         self._reset_pending = False
         self._last_log_key = ""
@@ -233,6 +250,8 @@ class RematchController:
         self._next_click_at = 0.0
         self._popup_seen_since = None
         self._popup_next_click_at = 0.0
+        self._promo_seen_since = None
+        self._promo_next_click_at = 0.0
         self._epoch += 1
 
     # ---------- 查询（便于界面/测试；字段读取不加锁，Python 下原子） ----------
@@ -321,6 +340,13 @@ class RematchController:
                 shot, popup_template, threshold=self.POPUP_MATCH_THRESHOLD, scales=scales
             )
 
+        promo_found = None
+        promo_template = self._get_promo_template()
+        if promo_template is not None:
+            promo_found = locate_rematch_button(
+                shot, promo_template, threshold=self.PROMO_MATCH_THRESHOLD, scales=scales
+            )
+
         # 阶段 3：短锁更新"看到/没看到按钮/弹窗"的状态，判断是否进入点击阶段
         with self._lock:
             if self._reset_pending or epoch != self._epoch:
@@ -337,6 +363,17 @@ class RematchController:
             else:
                 self._popup_seen_since = None
                 popup_ready = False
+            if promo_found:
+                if self._promo_seen_since is None:
+                    self._promo_seen_since = now
+                    logger.info("自动续局: 发现「段位提升」页面（升段结算），准备点击左下角返回")
+                promo_ready = (
+                    (now - self._promo_seen_since) >= max(0.0, float(self.PROMO_CONFIRM_SEC))
+                    and now >= self._promo_next_click_at
+                )
+            else:
+                self._promo_seen_since = None
+                promo_ready = False
             if found:
                 self._absent_since = None
                 if self._seen_since is None:
@@ -353,8 +390,15 @@ class RematchController:
                 py = int(round(float(region["top"]) + pcy + float(off_y) * pscale))
                 score = pscore
                 click_kind = "popup"
-            elif popup_found:
-                # 弹窗确认中/冷却中，先不动
+            elif promo_ready:
+                # 「段位提升」整屏页只有左下角返回箭头：点它回到普通结算屏
+                cx, cy, score, cscale = promo_found
+                off_x, off_y = self.PROMO_CLICK_OFFSET
+                px = int(round(float(region["left"]) + cx + float(off_x) * cscale))
+                py = int(round(float(region["top"]) + cy + float(off_y) * cscale))
+                click_kind = "promo"
+            elif popup_found or promo_found:
+                # 弹窗 / 段位提升页确认中或冷却中，先不动
                 return None
             elif not found:
                 self._throttled_log_locked(
@@ -406,6 +450,10 @@ class RematchController:
                 self._popup_next_click_at = self._now() + max(0.0, float(self.POPUP_CLICK_COOLDOWN_SEC))
                 self._next_click_at = 0.0  # 弹窗关掉后允许立即点「再来一局」
                 clicks = 0
+            elif click_kind == "promo":
+                self._promo_next_click_at = self._now() + max(0.0, float(self.PROMO_CLICK_COOLDOWN_SEC))
+                self._next_click_at = 0.0  # 返回普通结算屏后允许立即点「再来一局」
+                clicks = 0
             else:
                 self._clicks += 1
                 if self._clicks < max(1, int(self.MAX_CLICKS_PER_SETTLEMENT)):
@@ -417,6 +465,11 @@ class RematchController:
         if click_kind == "popup":
             logger.info(
                 f"自动续局: 已点击关闭「快速升级」弹窗 位置=({px},{py}) 匹配度={score:.2f}"
+            )
+            return (px, py)
+        if click_kind == "promo":
+            logger.info(
+                f"自动续局: 已点击「段位提升」返回按钮 位置=({px},{py}) 匹配度={score:.2f}"
             )
             return (px, py)
         logger.info(
@@ -466,6 +519,19 @@ class RematchController:
                 tpl = None
             self._popup_template = tpl if tpl is not None and getattr(tpl, "size", 0) else False
         return None if self._popup_template is False else self._popup_template
+
+    def _get_promo_template(self):
+        if self._promo_template is None:
+            tpl = None
+            try:
+                data = np.fromfile(self._promo_template_path, dtype=np.uint8)
+                if data.size:
+                    tpl = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            except Exception as e:
+                logger.warning(f"自动续局: 读取段位提升模板失败: {e}")
+                tpl = None
+            self._promo_template = tpl if tpl is not None and getattr(tpl, "size", 0) else False
+        return None if self._promo_template is False else self._promo_template
 
     def _get_clicker(self):
         if self._clicker is None:
