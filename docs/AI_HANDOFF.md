@@ -792,8 +792,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-29 中午 12:00–12:05：排位赛升段「段位提升」页点返回（本地提交，**未推送**）
 
-- 本地 `main` 领先 `origin/main` 25 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
+- 本地 `main` 领先 `origin/main` 27 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）。相关提交（新→旧）：
   - `docs: record ranked promotion screen dismissal`（§6.12、§10、§11）
+  - `docs: correct ahead-of-origin commit count in section 11`（本行计数修正）
   - `5463785` feat(auto-rematch): leave ranked promotion screen by clicking the back arrow before rematching（§6.12-2）
 - 新增/修改：`app/chess/auto_rematch.py`（promo 模板匹配 + 点左下角返回）、`app/images/ranked_promotion.png`（新，450×150）、`tests/test_auto_rematch.py`（+3 → 23 项）。
 - 验证：`unittest` **180 项 OK**；`py_compile` 通过；实点返回箭头 (1767,1377) 回到普通结算屏 → 自动续局 12:00:43 命中（0.98）→ 12:00:50 新局；run14 12:04:48 自动走子命中。
