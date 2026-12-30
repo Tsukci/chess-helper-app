@@ -3,7 +3,8 @@ import queue
 import threading
 import sys
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLabel, QPushButton, QApplication, QSizePolicy)
+                             QLabel, QPushButton, QApplication, QSizePolicy,
+                             QMenu, QInputDialog)
 from PySide6.QtCore import Qt, QPoint, QTimer, QEvent, QObject, Signal, QByteArray
 import json
 import subprocess
@@ -20,11 +21,14 @@ from app.chess.message_bus import message_bus
 from app.chess.context import context, consume_app_restart_request, write_restart_request, clear_restart_request
 from app.chess.auto_player import AutoPlayer
 from app.chess.auto_rematch import RematchController
+from app.chess.patrol import PatrolController
+from app.chess.kimi import KimiClient, format_balance
 from app.ui.board_display import BoardDisplay
 from app.themes.theme_manager import ThemeManager
 
 class MainWindow(QMainWindow):
     resume_polling_signal = Signal()  # 定义信号用于在主线程恢复轮询
+    kimi_balance_signal = Signal(str, str)  # (按钮文案, 悬停说明)，来自后台余额查询线程
 
 
     def __init__(self):
@@ -125,6 +129,7 @@ class MainWindow(QMainWindow):
         
         # 连接信号与槽
         self.resume_polling_signal.connect(lambda: self.check_platform_change(notify_always=False, schedule_next=True))
+        self.kimi_balance_signal.connect(self._apply_kimi_balance)
         
         # 顶部文本显示区域
         self.text_display = QLabel()
@@ -159,7 +164,23 @@ class MainWindow(QMainWindow):
         self.auto_play_btn.setToolTip("开启后，助手会用鼠标自动点击游戏棋盘走出推荐着法（需先开始分析）")
         self.auto_play_btn.clicked.connect(self.on_toggle_auto_play)
         middle_buttons_layout.addWidget(self.auto_play_btn, 1)
-        
+
+        # 巡查开关：棋子长时间无变化时自动排查并尝试自愈（见 app/chess/patrol.py）
+        self.patrol_btn = QPushButton("巡查：关")
+        self.patrol_btn.setCheckable(True)
+        self.patrol_btn.setFixedHeight(35)
+        self.patrol_btn.setFont(QFont("Arial", 10))
+        self.patrol_btn.setObjectName("secondary")
+        self.patrol_btn.setToolTip(
+            "开启后：棋子长时间没变化时自动排查原因并自愈——置前被遮挡/最小化的游戏窗口、"
+            "处理「比赛已结束」弹框并回大厅点「10分钟」、必要时用 Kimi 兜底、"
+            "仍不行就生成 WorkBuddy 工单（需同时开启「自动走子」）"
+        )
+        self.patrol_btn.clicked.connect(self.on_toggle_patrol)
+        self.patrol_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.patrol_btn.customContextMenuRequested.connect(self._on_patrol_context_menu)
+        middle_buttons_layout.addWidget(self.patrol_btn, 1)
+
         main_layout.addLayout(middle_buttons_layout)
         
         # 中间棋盘区域（stretch=1：窗口放大/缩小时由棋盘区吸收高度变化）
@@ -224,6 +245,17 @@ class MainWindow(QMainWindow):
         param_layout.addWidget(self.increase_btn)
         
         control_layout.addLayout(param_layout, 3)  # Stretch factor 3 (Most space for value)
+
+        # Kimi 余额（后台异步查询，不阻塞界面；点击可手动刷新）
+        self.kimi_balance_btn = QPushButton("Kimi --")
+        self.kimi_balance_btn.setFixedHeight(35)
+        self.kimi_balance_btn.setFont(QFont("Arial", 9))
+        self.kimi_balance_btn.setObjectName("tertiary")
+        self.kimi_balance_btn.setStyleSheet("")
+        self.kimi_balance_btn.setToolTip("Kimi 账户余额（点击刷新）")
+        self.kimi_balance_btn.clicked.connect(lambda: self._refresh_kimi_balance(manual=True))
+        control_layout.addWidget(self.kimi_balance_btn, 2)
+        self._kimi_balance_running = False
         main_layout.addLayout(control_layout)
         
         # 初始化UI消息队列和定时器（保持一直运行）
@@ -280,11 +312,41 @@ class MainWindow(QMainWindow):
             game_titles_provider=self._auto_play_game_titles,
             notify=self._auto_play_notify,
         )
+        # 应用内巡查：棋子长时间无变化时按 L1→L4 阶梯自愈（详见 app/chess/patrol.py）
+        self.patrol = PatrolController(
+            enabled_check=lambda: bool(getattr(context, "auto_patrol", False)),
+            active_check=lambda: self.is_running,
+            auto_play_check=lambda: bool(getattr(context, "auto_play", False)),
+            window_provider=lambda: self.platform_detector.find_game_window(context.platform),
+            game_titles_provider=self._auto_play_game_titles,
+            kimi_usage_path=self._patrol_usage_path(),
+            notify=self._patrol_notify,
+            interval_provider=lambda: float(getattr(context, "patrol_interval_sec", 75.0) or 75.0),
+        )
+        try:
+            self.patrol._on_kimi_call = self._refresh_kimi_balance
+        except Exception:
+            pass
+        self.patrol_btn.setChecked(bool(getattr(context, "auto_patrol", False)))
+        self._refresh_patrol_btn()
+        self._update_patrol_tooltip()
+        self._patrol_stop_event = threading.Event()
+        self._patrol_thread = threading.Thread(
+            target=self._patrol_loop, name="patrol", daemon=True
+        )
+        self._patrol_thread.start()
+
         self._rematch_stop_event = threading.Event()
         self._rematch_thread = threading.Thread(
             target=self._rematch_loop, name="auto-rematch", daemon=True
         )
         self._rematch_thread.start()
+
+        # Kimi 余额：启动后异步查一次，之后每 15 分钟刷新；点击余额也可手动刷新
+        self._kimi_balance_timer = QTimer(self)
+        self._kimi_balance_timer.timeout.connect(lambda: self._refresh_kimi_balance())
+        self._kimi_balance_timer.start(15 * 60 * 1000)
+        QTimer.singleShot(1200, self._refresh_kimi_balance)
 
         # 启动时执行一次平台检测（延迟执行以确保窗口完全加载），并强制显示结果，未检测到则开启轮询
         QTimer.singleShot(100, lambda: self.check_platform_change(notify_always=True, schedule_next=True))
@@ -421,13 +483,156 @@ class MainWindow(QMainWindow):
         return list(titles.get(context.platform, []))
 
     def _auto_play_notify(self, text):
+        try:
+            self.patrol.note_event(text)
+        except Exception:
+            pass
         message_bus.publish(Message(MessageType.STATUS, text))
+
+    # ---------- 应用内巡查 ----------
+
+    def _patrol_usage_path(self):
+        try:
+            from app.tools.utils import app_data_path
+            return app_data_path("patrol_kimi_usage.json")
+        except Exception:
+            return None
+
+    def _refresh_patrol_btn(self):
+        on = bool(self.patrol_btn.isChecked())
+        self.patrol_btn.setText("巡查：开" if on else "巡查：关")
+        font = self.patrol_btn.font()
+        font.setBold(on)
+        self.patrol_btn.setFont(font)
+
+    def on_toggle_patrol(self):
+        enabled = bool(self.patrol_btn.isChecked())
+        context.auto_patrol = enabled  # 持久化到运行时配置，下次启动保持
+        self._refresh_patrol_btn()
+        if enabled and not bool(getattr(context, "auto_play", False)):
+            self.update_text("巡查已开启（需同时开启「自动走子」才生效）", MessageType.STATUS)
+        else:
+            self.update_text("巡查已开启" if enabled else "巡查已关闭", MessageType.STATUS)
+        print(f"巡查: {'开启' if enabled else '关闭'}", flush=True)
+
+    def _update_patrol_tooltip(self):
+        try:
+            sec = int(round(float(getattr(context, "patrol_interval_sec", 75.0) or 75.0)))
+        except Exception:
+            sec = 75
+        self.patrol_btn.setToolTip(
+            f"开启后：棋子 {sec} 秒无变化即开始排查并自愈——置前被遮挡/最小化的游戏窗口、"
+            "处理「比赛已结束」弹框并回大厅点「10分钟」、必要时 Kimi 兜底、仍不行生成 WorkBuddy 工单；"
+            "需同时开启「自动走子」。右键可调整巡查间隔。"
+        )
+
+    def _on_patrol_context_menu(self, pos):
+        menu = QMenu(self)
+        try:
+            cur = int(round(float(getattr(context, "patrol_interval_sec", 75.0) or 75.0)))
+        except Exception:
+            cur = 75
+        for sec in (30, 60, 120, 300):
+            act = menu.addAction(f"{sec} 秒" + ("（当前）" if cur == sec else ""))
+            act.triggered.connect(lambda checked=False, s=sec: self._set_patrol_interval(s))
+        menu.addSeparator()
+        custom = menu.addAction("自定义…")
+        custom.triggered.connect(self._ask_patrol_interval)
+        menu.exec(self.patrol_btn.mapToGlobal(pos))
+
+    def _ask_patrol_interval(self):
+        try:
+            cur = int(round(float(getattr(context, "patrol_interval_sec", 75.0) or 75.0)))
+        except Exception:
+            cur = 75
+        val, ok = QInputDialog.getInt(
+            self, "巡查间隔", "棋子多久没变化开始排查（秒）：", cur, 10, 3600, 5
+        )
+        if ok:
+            self._set_patrol_interval(val)
+
+    def _set_patrol_interval(self, seconds):
+        try:
+            sec = int(seconds)
+        except (TypeError, ValueError):
+            return
+        context.patrol_interval_sec = sec
+        try:
+            self.patrol.set_interval(sec)
+        except Exception:
+            pass
+        self._update_patrol_tooltip()
+        p = self.patrol
+        self.update_text(
+            f"巡查间隔已设为 {sec} 秒（L2 {int(p.HARD_STALL_SEC)}s / Kimi {int(p.KIMI_MIN_STALL_SEC)}s / 工单 {int(p.TICKET_AFTER_SEC)}s）",
+            MessageType.STATUS,
+        )
+        print(f"巡查间隔: {sec} 秒", flush=True)
+
+    def _patrol_notify(self, text):
+        try:
+            message_bus.publish(Message(MessageType.STATUS, str(text)))
+        except Exception:
+            pass
+
+    def _patrol_loop(self):
+        """后台线程：每 2 秒让巡查状态机检查一次（平时只做一次内存比较）。"""
+        while not self._patrol_stop_event.is_set():
+            try:
+                self.patrol.tick()
+            except Exception as e:
+                print(f"巡查检查失败: {e}", flush=True)
+            self._patrol_stop_event.wait(2.0)
+
+    # ---------- Kimi 余额显示 ----------
+
+    def _refresh_kimi_balance(self, manual=False):
+        """后台线程查询 Kimi 余额（余额接口免费），通过信号回主线程更新按钮文案。"""
+        if getattr(self, "_kimi_balance_running", False):
+            return
+        self._kimi_balance_running = True
+        win = self
+
+        def worker():
+            text, tip = "Kimi --", "Kimi 账户余额"
+            try:
+                client = KimiClient(timeout=8.0)
+                if not client.configured:
+                    text, tip = "Kimi 未配置", "未检测到环境变量 MOONSHOT_API_KEY，无法查询 Kimi 余额"
+                else:
+                    info = client.balance()
+                    text = f"Kimi {format_balance(info)}"
+                    tip = (
+                        f"Kimi 可用余额 {format_balance(info)}"
+                        f"（代金券 ¥{float(info.get('voucher', 0.0)):.2f} / 现金 ¥{float(info.get('cash', 0.0)):.2f}）"
+                        "，点击刷新"
+                    )
+            except Exception as e:
+                tip = f"Kimi 余额查询失败: {e}（点击重试）"
+            finally:
+                win._kimi_balance_running = False
+            try:
+                win.kimi_balance_signal.emit(text, tip)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="kimi-balance", daemon=True).start()
+
+    def _apply_kimi_balance(self, text, tip):
+        try:
+            self.kimi_balance_btn.setText(str(text))
+            self.kimi_balance_btn.setToolTip(str(tip))
+        except Exception:
+            pass
 
     def _rematch_loop(self):
         """后台线程：每 1 秒检查一次是否出现「再来一局」按钮（模板匹配较重，不占 UI 线程）。"""
         while not self._rematch_stop_event.is_set():
             try:
-                self.rematch.tick()
+                clicked = self.rematch.tick()
+                if clicked:
+                    # 续局/关弹窗/段位返回等点击都属于「有进展」，刷新巡查停滞计时
+                    self.patrol.note_activity("自动续局点击")
             except Exception as e:
                 print(f"自动续局检查失败: {e}", flush=True)
             self._rematch_stop_event.wait(1.0)
@@ -544,6 +749,10 @@ class MainWindow(QMainWindow):
                     )
                     arr = result.kwargs.get('array')
                     self._latest_board_array = [row[:] for row in arr] if arr else None
+                    try:
+                        self.patrol.note_board(arr)
+                    except Exception:
+                        pass
                     self.update_text(result.content, result.type)
                 elif result.type == MessageType.PIECES:
                     # 更新棋子位置
@@ -551,6 +760,10 @@ class MainWindow(QMainWindow):
                     arr = result.kwargs['array']
                     self.board_display.update_pieces(arr)
                     self._latest_board_array = [row[:] for row in arr] if arr else None
+                    try:
+                        self.patrol.note_board(arr)
+                    except Exception:
+                        pass
                 elif result.type == MessageType.MOVE_CODE:
                     # 更新着法箭头
                     self.board_display.update_arrow(result.content, result.kwargs['is_red'])
@@ -952,6 +1165,10 @@ class MainWindow(QMainWindow):
             self.manual_positioner.cleanup()
         self.auto_player.shutdown()  # 停止自动走子后台线程，避免退出过程中再点击
         self._rematch_stop_event.set()  # 停止自动续局检查线程
+        try:
+            self._patrol_stop_event.set()  # 停止巡查线程
+        except Exception:
+            pass
 
         self.close_queue()
         
@@ -973,6 +1190,10 @@ class MainWindow(QMainWindow):
         self.auto_player.shutdown()
         try:
             self._rematch_stop_event.set()
+        except Exception:
+            pass
+        try:
+            self._patrol_stop_event.set()
         except Exception:
             pass
         self.close_queue()

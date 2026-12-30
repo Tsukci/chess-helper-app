@@ -155,6 +155,8 @@ class ChessContext:
     _side_lock: str = "auto"  # 己方颜色锁定: auto / red / black
     _auto_restart_minutes: float = 30.0  # 定时清理重启间隔（分钟，<=0 关闭）
     _auto_play: bool = False  # 自动走子（自动点击棋盘）开关
+    _auto_patrol: bool = False  # 应用内巡查（卡住自愈）开关
+    _patrol_interval_sec: float = 75.0  # 巡查间隔：棋子多久没变化开始排查（秒）
     
     
     def __post_init__(self):
@@ -273,6 +275,15 @@ class ChessContext:
 
             # 自动走子开关（默认关闭）
             self._auto_play = bool(config.get('auto_play', False))
+            # 应用内巡查开关（默认关闭；开启后随「自动走子」一起工作）
+            self._auto_patrol = bool(config.get('auto_patrol', False))
+            # 巡查间隔（秒）：棋子多久没变化开始排查；其余阈值按它推算
+            try:
+                self._patrol_interval_sec = float(config.get('patrol_interval_sec', 75.0) or 75.0)
+            except (TypeError, ValueError):
+                self._patrol_interval_sec = 75.0
+            if self._patrol_interval_sec <= 0:
+                self._patrol_interval_sec = 75.0
 
             # 预加载当前平台的模型（若该平台已加载过则直接复用）
             _ = self.piece_recognizer
@@ -328,6 +339,10 @@ class ChessContext:
             config['auto_restart_minutes'] = self._auto_restart_minutes
             # 保存自动走子开关
             config['auto_play'] = self._auto_play
+            # 保存应用内巡查开关
+            config['auto_patrol'] = self._auto_patrol
+            # 保存巡查间隔
+            config['patrol_interval_sec'] = self._patrol_interval_sec
             
             # 获取引擎参数的副本
             with self._engine_params_lock:
@@ -404,6 +419,34 @@ class ChessContext:
     def auto_play(self, value: bool) -> None:
         """设置自动走子开关并持久化"""
         self._auto_play = bool(value)
+        self.save_config()
+
+    @property
+    def auto_patrol(self) -> bool:
+        """应用内巡查（自动对局卡住自愈）是否开启"""
+        return self._auto_patrol
+
+    @auto_patrol.setter
+    def auto_patrol(self, value: bool) -> None:
+        """设置巡查开关并持久化"""
+        self._auto_patrol = bool(value)
+        self.save_config()
+
+    @property
+    def patrol_interval_sec(self) -> float:
+        """巡查间隔（秒）：棋子多久没变化开始排查"""
+        return self._patrol_interval_sec
+
+    @patrol_interval_sec.setter
+    def patrol_interval_sec(self, value) -> None:
+        """设置巡查间隔并持久化（非法值忽略）"""
+        try:
+            sec = float(value)
+        except (TypeError, ValueError):
+            return
+        if sec <= 0:
+            return
+        self._patrol_interval_sec = max(10.0, min(7200.0, sec))
         self.save_config()
 
     

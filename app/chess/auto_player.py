@@ -226,6 +226,15 @@ class WindowsInputAPI:
         except Exception:
             return ""
 
+    def is_minimized(self, hwnd) -> bool:
+        """窗口是否处于最小化（iconic）状态。"""
+        if not self.available or not hwnd:
+            return False
+        try:
+            return bool(self._u.IsIconic(int(hwnd)))
+        except Exception:
+            return False
+
     def _alt_tap(self) -> bool:
         """轻敲一次 Alt：让本进程获得「最近收到输入」的资格，绕过 Windows 前台锁定。"""
         try:

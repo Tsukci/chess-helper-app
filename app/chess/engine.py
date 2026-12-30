@@ -81,14 +81,22 @@ def think_range_ms(engine_params=None) -> Tuple[int, int]:
 
 
 def describe_engine_budget(engine_params=None) -> str:
-    """给界面用的可读说明，例如 ``depth 20 → 思考 1.6–5.2 秒（简单快、困难慢）``。"""
+    """给界面用的可读说明，例如 ``depth 20（引擎搜索深度 20 层/半步）→ 思考 1.6–5.2 秒``。"""
     params = engine_params or {}
     easy, hard = think_range_ms(params)
     raw_go = params.get('goParam') or 'depth'
     if raw_go == 'depth':
+        depth_raw = params.get('depth', '20')
+        try:
+            depth_val = int(depth_raw)
+        except (TypeError, ValueError):
+            depth_val = int(DEFAULT_ENGINE_PARAMS.get('depth', 20))
+        max_depth = DEPTH_MAX_MOVETIME_MS // DEPTH_MS_PER_UNIT  # 53：再大也是 8 秒预算
+        cap_note = "，已到时间上限（再调大基本不再变强）" if depth_val >= max_depth else ""
         return (
-            f"depth {params.get('depth', '20')} → 思考 {easy / 1000:.1f}–{hard / 1000:.1f} 秒"
-            "（简单快、困难慢）"
+            f"depth {depth_raw}（引擎搜索深度约 {depth_raw} 层/半步，越大越强）→ "
+            f"思考 {easy / 1000:.1f}–{hard / 1000:.1f} 秒"
+            f"（简单快、困难慢）{cap_note}"
         )
     return f"思考 {easy / 1000:.1f}–{hard / 1000:.1f} 秒（简单快、困难慢）"
 
