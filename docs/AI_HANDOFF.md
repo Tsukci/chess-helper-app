@@ -395,7 +395,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **界面精简（`ui/main_window.py` 约 1558 → 1350 行）**
 - 中间行：`开始`（`start_btn`，stretch 2）+ `自动走子：关/开`（`auto_play_btn`，checkable，objectName `secondary`）。
-- 底行：`退出`、`定位`（`reposition_btn`，两点手动定位）、参数 `−`/`param_label`/`+`（只调 `depth` 1–200，并把 `goParam` 强制为 `depth`；tooltip 由 `describe_engine_budget` 显示实际计时）。
+- 底行：`退出`、`定位`（`reposition_btn`，两点手动定位）、强度滑条 `param_slider`（QSlider，depth 13–54；左端 `快`=2 秒下限、右端 `强`=顶格 8 秒上限，拖动写回 `depth` 并强制 `goParam=depth`；档位数字 `param_label`；tooltip 由 `describe_strength_slider` 显示方向语义与实际计时）。
 - 删掉的控件/菜单：棋盘皮肤按钮与菜单、换边（侧锁）菜单、设置菜单（连续/定时/参数模式）、`manual_refresh`、`变招` 等；`__init__` 读到 `goParam != "depth"` 会自动改回 `depth` 并保存。
 - 配置：`app/json/game_config.json` 去掉 `analysis_mode`，新增 `"auto_play": false`；`board_index/theme/side_lock` 无 UI 入口但保留兜底生效（见 CONFIG.md）。旧运行时配置里的 `analysis_mode` 被忽略，下次保存自然消失。
 
@@ -630,6 +630,14 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 7. **验证**：`unittest` **217 项 OK**（新增 `tests/test_patrol.py` 28 项：L1 置前/最小化恢复/重试、L2 弹框→大厅→10分钟点击坐标与冷却/上限/被遮挡跳过/模板分类、L3 Kimi 坐标换算/限额/余额不足/未配置/失败退避/用量持久化/回复解析、L4 工单证据/不重复/恢复后新工单；`tests/test_kimi.py` 9 项：余额/格式化/对话与视觉请求体/错误包装）；`py_compile` 通过；离屏冒烟验证按钮/开关/间隔联动/Kimi 余额显示 `Kimi ¥42.52`/配置读写；`auto_restart_minutes` 已从测试值 0 还原成 30，`auto_patrol` 默认关、`patrol_interval_sec` 默认 75。
 8. **未做/待观察**：尚未在真实对局里跑过新版巡查（做功能时游戏窗口没开，用户在用 Word）。首次实跑重点看：① L2 点「确定」→ 大厅 →「10分钟」是否按预期各等 4 s/25 s；② L3 Kimi 首次真实诊断的延迟与命中率（现有余额 ¥42.52，按当前约束每天最多 10 次）；③ 外部 30 分钟巡检 automation（`32397c1b-…`，计划时间已是今天的过去时刻）仍留着未删，确认 app 内巡查稳定后应删除。工具后台启动实例的 30 分钟定时重启仍会 exit=5，挂机请双击桌面「象棋助手」。
 
+### 6.15 2026-12-30 晚：引擎强度参数改成滑条（左快右强、最右顶格）
+
+- 提交：`d96087d` feat(ui): replace engine depth +/- buttons with a left-fast/right-max strength slider。
+- 界面：底栏原 `−` / 数字 / `+` 换成 `QSlider`（`param_slider`，objectName `paramSlider`，范围 depth **13–54**）+ 左端「快」/ 右端「强」小标签（`paramHint`）+ 档位数字 `param_label`；拖动一步写回 `engine_params.depth`（`goParam` 强制 `depth`，与原按钮一致），同值不重复写盘。tooltip 改由 `describe_strength_slider` 生成：「强度滑条：往左越快、往右越强，最右为顶格｜depth N（引擎搜索深度约 N 层/半步）→ 思考 x–y 秒」，到 54 时额外提示「已到顶格 / 已到时间上限」。
+- 语义对齐（`app/chess/engine.py`）：新增 `SLIDER_MIN_DEPTH=13`（13×150=1950 → 钳到 2000 ms，最快）、`SLIDER_MAX_DEPTH=54`（54×150=8100 → 钳到 8000 ms，顶格；53 只有 7950 ms 差 50 ms 不到顶，所以上界取 54）、`clamp_slider_depth()`、`describe_strength_slider()`。滑条范围只覆盖实际有效区间，不再有「调到 1–13 没区别 / 调到 54–200 没区别」的死区；旧配置里范围外的 depth 启动时自动归一化保存。
+- 主题：`light.qss` / `dark.qss` 删除 `QPushButton#paramBtn`，新增 `QSlider#paramSlider`（左侧已填充进度条 + 圆角手柄，浅色 #4876AA / 深色 #5C86B8）与 `QLabel#paramHint`。
+- 验证：`unittest` **220 项 OK**（`tests/test_engine_budget.py` 新增 4 项：滑条上下界对应 2 s/8 s、右移预算单调不减、`clamp_slider_depth`、`describe_strength_slider` 文案）；`py_compile` 通过；离屏冒烟（临时 `APPDATA`，`APPDATA` 不污染真实配置）确认 range 13–54、默认 20、拖到 54 写盘 `depth=54` 且 tooltip 出现「已到顶格」、拖到 13 写盘 `depth=13`，浅/深色截图各一张（`_live4/slider_light.png`、`slider_dark.png`）。
+
 ## 7. 已知问题、限制与坑（按优先级）
 
 1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
@@ -638,10 +646,10 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 4. **坐标与本机环境强绑定**：`regions.board`、头像区是本机物理像素；换分辨率/缩放/显示器、JJ 窗口布局大改后，依赖实时自标定，失败则手动定位。`game_config.json` 里的校准值不要当成跨机器通用常量。
 5. **置顶悬浮窗遮挡**：OEM 工具栏、桌面停靠栏、输入法/聊天弹窗等 topmost 窗口可能盖住助手或 JJ 窗口；助手只钳制自己的顶部位置，不能替用户关闭其它悬浮窗。
 6. **皮肤泛化**：格线检测对装饰性强的皮肤（绿皮、木纹深红皮）曾出问题，已有 Hough/经验带/圆盘仲裁多重兜底，但新皮肤仍可能需要补训练数据（`retrain/review/*.png` 旧截图与 `retrain/work/` 诊断脚本已于 2026-12-28 清理，重新采集用 `collect.py`，诊断脚本从提交 `1c0a3b7` 取回）；棋子模型对未见皮肤边缘裁切样本可能误分类。
-7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。目前会触发 `save_config()` 的：`auto_play`（自动走子开关）、`engine_params`（± 调 depth）、`auto_restart_minutes`、手动定位写入的 `regions`；`theme/board_index/side_lock` 已无 UI 入口但手改仍生效。`analysis_mode` 已移除。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
+7. **配置分两份**：仓库 `app/json/game_config.json` 是只读默认（入库）；运行时改动写 `%APPDATA%\ChessHelper\game_config.json`（叠加生效）。目前会触发 `save_config()` 的：`auto_play`（自动走子开关）、`engine_params`（强度滑条调 depth）、`auto_restart_minutes`、手动定位写入的 `regions`；`theme/board_index/side_lock` 已无 UI 入口但手改仍生效。`analysis_mode` 已移除。手改前先退程序；若要改实际生效值改运行时文件，删掉它则回到仓库默认。
 8. **日志位置反直觉**：Windows 上文件日志在 `C:\Users\<用户>\Library\Logs\chess-helper-app\`（代码用 `~/Library/Logs`，沿用 macOS 路径习惯），不在 `%APPDATA%`。
 9. **DEBUG 不可见**：大量诊断是 `print`，不进日志文件；必须用重定向方式启动才能看到 `[continuous] region=`、`[DEBUG_GRID]`、`定时清理重启` 等。
-10. **引擎参数语义**：depth 模式实际被换算成 2–8 s 时间预算（§6.3，depth 20 = 3 s），UI 上把 depth 调到很大不会无限深搜；需要更长思考用 movetime 模式。
+10. **引擎参数语义**：depth 模式实际被换算成 2–8 s 时间预算（§6.3，depth 20 = 3 s），UI 强度滑条范围 13–54（左最快 2 s、右顶格 8 s），拖到最右也只是 8 s 基础预算；需要更长思考用 movetime 模式（手改 `goParam`/`movetime`）。
 11. **自动重启的调试干扰**：30 分钟后进程会被替换；长时间 py-spy/复现实验时先把 `auto_restart_minutes` 设 0。自动重启的新进程没有重定向 stdout（detached），其 print 不落 `gui_out.log`。
 12. **引擎/子进程「秒退」（exit code=5）**：2026-12-28 23:40 查明为 **WorkBuddy 工具沙盒假象**（§6.3.2）：从工具命令启动的进程树在命令结束后 spawn 任何子进程都 `exit=5`（ACCESS_DENIED）；用户桌面启动的实例历史 0 次、不受影响。**留给用户用的实例必须让用户双击桌面图标启动**。代码侧仍保留三层防护：`_position` 只发裸 FEN（根除非法着法崩溃）、`start()` 3 次重试、`_maybe_request_app_restart` 连续 2 次失败（且曾成功过）→ 看门狗重启助手（60 s 冷却，§6.3.2）。日志关键字：「请求自动重启助手进程」「引擎无法恢复（…），自动重启助手」「自动重启(…)：已通知看门狗」「`watchdog.log` spawned app alive/exited early/exit=5」。
 13. **共享 conda 环境**：`.venv` 的 base 是 `D:\miniconda\envs\myenv`；不要卸载/升级该环境里的包，也不要删除它。依赖安装优先装进 `.venv`（`.\.venv\Scripts\python.exe -m pip install ...`）。
@@ -724,8 +732,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-30 扩到 **217 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 23 项、兵卒位置校验 2 项、应用内巡查 28 项、Kimi 客户端 9 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-30 扩到 **220 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 23 项、兵卒位置校验 2 项、应用内巡查 28 项、Kimi 客户端 9 项）；FEN 校验、配置合并等也覆盖。
 - [x] 把外部「30 分钟巡检」沉淀进 app（2026-12-30，§6.14）：巡查按钮 + L1–L4 自愈阶梯 + Kimi 视觉兜底（限额/余额门槛）+ WorkBuddy 工单 + Kimi 余额显示；巡查间隔可右键调整（默认 75 s）。
+- [x] 引擎强度改为滑条（2026-12-30，§6.15）：`param_slider` 范围 depth 13–54，左快右强、最右顶格（8 秒上限），旧值启动自动归一化。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -877,3 +886,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 5. 进程在但不动：`py-spy dump --pid <实际PID>` 看线程栈；CPU 高则查 ONNX/OpenCV 线程设置是否被回退。
 6. 识别错：先区分几何还是模型（§9.1）；引擎不出着：查 `pikafish.exe` 与 nnue、引擎日志/重试记录。
 7. 确认是启动慢而非崩溃后，耐心等待或让用户切 OEM 高能模式；不要重复开实例。
+
+### 2026-12-30 晚：引擎强度滑条（本地提交 `d96087d`，**已推送**）
+
+- 提交：`d96087d` feat(ui): replace engine depth +/- buttons with a left-fast/right-max strength slider（`app/chess/engine.py`、`app/ui/main_window.py`、`app/themes/light.qss`、`app/themes/dark.qss`、`tests/test_engine_budget.py`）；本段 docs 更新另提交一次。
+- 验证：`unittest` **220 项 OK**；`py_compile` 通过；离屏冒烟通过（详见 §6.15）。
+- 本次按用户明确要求推送到 GitHub（`git push` 走 12-26 记录的 SOCKS5 单命令代理，不改全局 git config、不动 v2rayN）；推送结果见下一行记录。

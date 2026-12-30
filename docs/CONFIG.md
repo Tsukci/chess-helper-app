@@ -64,7 +64,7 @@
 | `side_lock` | string | `"auto"` / `"red"` / `"black"`，缺省 `auto` | 己方执子颜色锁定的兜底值（界面上已去掉该菜单）。`auto` 时按将帅位置自动判断红黑；仅当将帅缺失时用此值兜底（`context.py`、`checker.py`） |
 | `auto_play` | bool | 默认 `false` | **自动走子**开关（界面「自动走子」按钮，状态会保存）。`true` 时，助手在给出主推荐着法后自动用鼠标点击游戏棋盘的起点/终点完成落子；落子前等待按难度随机（简单 0.9–1.8 秒 / 困难 2.0–3.5 秒），「起点→终点」间隔随机 0.22–0.62 秒；等待期间持续采样画面复核局面未过期、起点属于我方、游戏窗口在前台且未被遮挡，点击后等待识别到棋盘变化（没变化最多重试 1 次）。日志/提示关键字「自动走子」；代码见 `app/chess/auto_player.py`、难度刻度见 `app/chess/pace.py` |
 | `auto_restart_minutes` | number | `30.0`；`<= 0` 关闭 | 定时清理重启间隔（分钟）。到点后 `main_window.py::_auto_restart` 用 detached 新进程拉起 `.venv\Scripts\python.exe -u <app\main.py>`，再正常退出旧进程（重启前会先释放单实例锁，拉起失败会重新抢回锁）。测试时可临时改成 `0.4` 验证，验证后改回 30 |
-| `engine_params` | object | 见 §2.3 | Pikafish UCI 分析参数（字符串值，UI 加减按钮直接改） |
+| `engine_params` | object | 见 §2.3 | Pikafish UCI 分析参数（字符串值，UI 强度滑条直接改） |
 
 ### 2.2 `JJ` / `TT` 平台块
 
@@ -116,7 +116,7 @@
 | 字段 | 说明 |
 |---|---|
 | `goParam` | 当前生效的思考预算类型：`"depth"`（按深度）或 `"movetime"`（按毫秒）。**默认 `"depth"`（界面显示 `20`）**；界面已去掉 depth/movetime 切换，UI 始终按 depth 显示和调整（启动时若配置不是 depth 会自动改回 depth）。如需固定毫秒预算，可退出助手后手改运行时配置的 `goParam`/`movetime`（此时界面上的 depth 数值不参与计算） |
-| `depth` | 深度值（UCI `go depth N` 的意图值），界面 −/+ 范围 1–200；默认 `20` |
+| `depth` | 深度值（UCI `go depth N` 的意图值）；界面强度滑条范围 13–54（左=最快 2 秒，右=顶格 8 秒；范围外的旧值启动时自动归一化），默认 `20` |
 | `movetime` | 时间预算毫秒；默认 `8000`，仅在 `goParam="movetime"` 时生效（非法值回退 `3000`）。界面已无入口，仅配置保留 |
 
 **实现细节（`app/chess/engine.py::resolve_go_command`）**：Pikafish 在同时给 depth 时会忽略 movetime，而无界深搜在复杂局面可能超过 35 秒读超时，所以 `goParam="depth"` 时程序会把深度意图**换算成有界时间预算**：
@@ -137,7 +137,7 @@ goParam="movetime" → 直接使用 movetime（限制在 1000–60000 ms；非�
 实际思考时间 = 基础预算 × (0.55 + 1.2 × 难度)，钳制在 1200–9000 ms
 ```
 
-默认 depth 20：**简单约 1.6 秒、困难约 5.2 秒**（开局普遍 ~2.5 秒，中局关键选择更久）。探测失败时按默认难度 0.5（基础 ×0.55~1.75 的中段）处理，不影响出招。鼠标悬停在参数数字上会显示区间 tooltip（`describe_engine_budget`，例如 `depth 20 → 思考 1.6–5.2 秒（简单快、困难慢）`）。
+默认 depth 20：**简单约 1.6 秒、困难约 5.2 秒**（开局普遍 ~2.5 秒，中局关键选择更久）。探测失败时按默认难度 0.5（基础 ×0.55~1.75 的中段）处理，不影响出招。鼠标悬停在滑条/档位数字上会显示区间 tooltip（`describe_strength_slider`，例如 `强度滑条：往左越快、往右越强，最右为顶格｜depth 20 … → 思考 1.6–5.2 秒（简单快、困难慢）`）。
 
 **引擎崩溃/非法命令的处理**：Pikafish 收到与局面不匹配的 `position ... moves ...`（例如识别抖动产生的非法着法序列）会打印 `CRITICAL ERROR: ... Illegal move: <move>` 并直接退出（实测 exit code 1/5）。现处理方式：
 
