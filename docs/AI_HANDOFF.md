@@ -611,6 +611,25 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ---
 
+### 6.14 2026-12-30 晚：把外部 30 分钟巡检装进 app（巡查按钮 + 自愈阶梯 + Kimi 兜底 + 余额显示）
+
+**背景**：12-30 白天靠 WorkBuddy 外部 30 分钟巡检维持 run19（09:29–18:42，9 h 13 m，1900 次落子、66 次自动续局、0 ERROR/Traceback）。10:39 结算后 JJ 弹出全屏「比赛已经结束，点击“确定”返回大厅」遮住棋盘，助手空转约 22 分钟（全是 MARKER_MISSING）；11:01 外部巡检截图发现 → 点「确定」回大厅 → 点「10分钟」→ 重启助手才恢复。用户要求：把这类巡查工作装进 app，在「自动走子」旁加「巡查」按钮，要求可靠且经济（先看棋子有没有连续变化，长时间没变化才分析原因；实在不行才用 Kimi；仍不行把问题提交 WorkBuddy 修；最终目标是少用 Kimi、大部分问题程序解决），并把 Kimi 余额显示在 app 上。
+
+**实现（`app/chess/patrol.py`，本地提交 `1c3f7ae`，**未推送**）**
+1. **按钮与配置**：中间按钮行新增 `巡查：关/开`（可勾选，持久化运行时配置 `auto_patrol`，默认关；需同时开启「自动走子」才生效）。**右键巡查按钮**可改巡查间隔（预设 30/60/120/300 秒或自定义 10–3600 秒，持久化 `patrol_interval_sec`，默认 75 s）；其余阈值按它推导：L2=2×、Kimi=3.2×（至少 +30s）、强制 Kimi=+max(30,间隔)、工单=8×（至少 +60s）、L1 重试=min(30, 0.4×)。
+2. **进度信号**：`main_window` 每次收到 `CHANGE/PIECES` 棋盘消息调用 `patrol.note_board(arr)`（只有棋盘内容真的变了才刷新计时）；自动续局线程 `rematch.tick()` 返回点击（再来一局/关弹窗/段位返回）调用 `note_activity`。正常对局每 2 s tick 只做一次内存比较，**不截图、不联网、不点鼠标**。
+3. **自愈阶梯（默认间隔 75 s）**：
+   - **L1（75 s）**：只查游戏窗口是否最小化/在后台/棋盘中心被置顶窗遮挡，用 `WindowsInputAPI.activate_window` 置前（新增 `is_minimized`）；每 30 s 重试，不截图不点击。
+   - **L2（150 s）**：截一次游戏窗口做灰度模板匹配：`images/match_ended_popup.png`（「比赛已经结束，点击“确认”返回大厅」弹框，点「确定」，偏移 (-22,115)）→ 4 s 后看大厅；`images/lobby_10min.png`（大厅「10分钟」按钮）→ 点它（4 s 后大厅出现、点后给 25 s 匹配期）。未知界面只记录不乱点；每次停滞最多 6 次确定性点击。
+   - **L3（240 s，且 L2 已有界面识别、≥2 次未知或动作额度用尽或到 330 s）**：Kimi 视觉兜底。`kimi-k3.2-flash` 支持图片输入（`data:image/jpeg;base64`），发 420px 宽 JPEG(q60) 游戏窗口截图 + 现场摘要，要求只回一行 JSON（`cause` + `action`）；**只接受白名单动作**：截图内坐标的单击或 `none`（坐标按原图比例换算回屏幕，点击前做可见性校验）。经济性约束：每次停滞 ≤2 次、全局间隔 ≥120 s、每日 ≤10 次（`%APPDATA%\ChessHelper\patrol_kimi_usage.json` 跨进程计数）、余额 < ¥3 不调用、`reasoning_effort="low"`（实测同一张小图 completion 75→30 tokens）、`max_tokens=320`；余额查询缓存 10 分钟。
+   - **L4（600 s 仍无起色，或 Kimi 次数/余额用尽）**：写 WorkBuddy 工单到 `D://WorkBuddyData//chess-patrol//tickets//ticket-YYYYmmdd-HHMMSS//`（可用环境变量 `CHESS_PATROL_TICKET_DIR` 覆盖）：`ticket.json`（现场、尝试次数、Kimi 结果、最近 60 条事件）、`game.png`、`full.png`、`log_tail.txt`、`README.md`；同一停滞事件 30 分钟内不重复写。**WorkBuddy 侧读取 `ticket.json` + 截图判断原因：能改代码/补模板就修，否则按现场处理并告知用户。**
+   - 任意时刻棋子重新变化或续局点击即视为恢复：计数清零，阶段 ≥L2 时发界面提示「巡查: 对局已恢复」。
+4. **模板与回放验证**：`match_ended_popup.png`（480×104，取自 `mon_1131.png` [618:722,160:640]）、`lobby_10min.png`（142×60，取自 `mon_1231_lobby.png` [1002:1062,230:372]）；阈值 0.80 / 0.85；用 `_live4/mon_*.png` 27 张历史截图回放：弹框 0.98–1.00、大厅 0.97–1.00、其余棋盘/匹配/结算/大厅以外画面全部未命中。
+5. **Kimi 余额显示**：底栏新增 `Kimi ¥42.52` 按钮（`objectName=tertiary`）：启动后 1.2 s 异步查一次、每 15 分钟刷新、点击手动刷新、巡检调用 Kimi 后也刷新；tooltip 显示可用/代金券/现金；未配置 `MOONSHOT_API_KEY` 时显示「Kimi 未配置」。余额接口 `/v1/users/me/balance` 免费、不耗 token（实测 2026-12-30 19:47 可用 ¥42.52 = 代金券 ¥3.76 + 现金 ¥38.76）。
+6. **引擎参数说明修正**：界面那个数字是 **`depth`（引擎搜索深度，单位「层/半步」，不是「往后算 n 步/回合」）**，且实际发给 Pikafish 的是限时预算 `movetime = clamp(depth×150ms, 2000, 8000)`（depth 20→3 s；depth ≥54 都是 8 s 上限），再按难度乘以 0.55–1.75 的节奏系数（简单快、困难慢）；`describe_engine_budget` 的 tooltip 已改写成「引擎搜索深度约 N 层/半步」并在 ≥53 时提示「已到时间上限（再调大基本不再变强）」。
+7. **验证**：`unittest` **217 项 OK**（新增 `tests/test_patrol.py` 28 项：L1 置前/最小化恢复/重试、L2 弹框→大厅→10分钟点击坐标与冷却/上限/被遮挡跳过/模板分类、L3 Kimi 坐标换算/限额/余额不足/未配置/失败退避/用量持久化/回复解析、L4 工单证据/不重复/恢复后新工单；`tests/test_kimi.py` 9 项：余额/格式化/对话与视觉请求体/错误包装）；`py_compile` 通过；离屏冒烟验证按钮/开关/间隔联动/Kimi 余额显示 `Kimi ¥42.52`/配置读写；`auto_restart_minutes` 已从测试值 0 还原成 30，`auto_patrol` 默认关、`patrol_interval_sec` 默认 75。
+8. **未做/待观察**：尚未在真实对局里跑过新版巡查（做功能时游戏窗口没开，用户在用 Word）。首次实跑重点看：① L2 点「确定」→ 大厅 →「10分钟」是否按预期各等 4 s/25 s；② L3 Kimi 首次真实诊断的延迟与命中率（现有余额 ¥42.52，按当前约束每天最多 10 次）；③ 外部 30 分钟巡检 automation（`32397c1b-…`，计划时间已是今天的过去时刻）仍留着未删，确认 app 内巡查稳定后应删除。工具后台启动实例的 30 分钟定时重启仍会 exit=5，挂机请双击桌面「象棋助手」。
+
 ## 7. 已知问题、限制与坑（按优先级）
 
 1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
@@ -705,7 +724,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **识别 / 棋力**
 - [ ] 多皮肤数据采集与泛化（绿皮/木纹/石头等），扩充 `retrain/review/labels.json` 后重训；关注边缘列与炮/卒/砲/兵混淆（旧标注截图已清，需重新 `collect.py` 采集）。
-- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-29 扩到 **180 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 23 项、兵卒位置校验 2 项）；FEN 校验、配置合并等也覆盖。
+- [x] 为 board_coords 映射、checker 合法性、engine 预算换算补单元测试（`tests/`，2026-12-30 扩到 **217 项**，含自动走子 29 项、节奏刻度 10 项、处理器稳定闸门/节流/风暴转结算 16 项、checker 结算退出 3 项、标定锁存/后台重定位 16 项、非法盘面拦截与引擎拒绝记忆 20 项、自动续局 23 项、兵卒位置校验 2 项、应用内巡查 28 项、Kimi 客户端 9 项）；FEN 校验、配置合并等也覆盖。
+- [x] 把外部「30 分钟巡检」沉淀进 app（2026-12-30，§6.14）：巡查按钮 + L1–L4 自愈阶梯 + Kimi 视觉兜底（限额/余额门槛）+ WorkBuddy 工单 + Kimi 余额显示；巡查间隔可右键调整（默认 75 s）。
 - [x] 引擎默认参数评估：保持默认 `depth 20` 显示，基础预算 3 秒（12-28 23:00 由 8 秒调低，§6.3），12-29 起再按难度系数 0.55–1.75 伸缩（1.6–5.2 s），参数悬停 tooltip 显示区间（§6.7）。
 - [ ] 结算/轮次判定继续积累误判案例，扩展 latch 与 FEN 锚点恢复的测试。
 
@@ -818,6 +838,12 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 本段**无代码改动**，仅 `docs/AI_HANDOFF.md`（新增 §6.13、更新 §10、§11）。
 - 提交：`docs: record overnight ranked 10-minute run (run15-run17, 87 games)`。
 - 验证：`unittest` 仍 **180 项 OK**（本段未改代码）；实局数据见 §6.13（run17 整夜 8h16m、87 局、86 次续局、0 错误）。
+
+### 2026-12-30 晚：应用内巡查 + Kimi 兜底 + Kimi 余额（本地提交，**未推送**）
+
+- 提交：`1c3f7ae` feat: in-app patrol (self-heal ladder, Kimi fallback, WorkBuddy tickets, Kimi balance)（含 `app/chess/patrol.py`、`app/chess/kimi.py`、2 个巡查模板、`tests/test_patrol.py`、`tests/test_kimi.py`、界面/上下文/参数提示改动）；本段 docs 更新另提交一次。
+- 验证：`unittest` **217 项 OK**；`py_compile` 通过；离屏冒烟 + 历史截图模板回放通过（详见 §6.14）；`auto_restart_minutes` 已还原 30，`auto_patrol=False`、`patrol_interval_sec=75`。
+- 本地 `main` 领先 `origin/main` 30 个提交（含本段 docs 提交；`git rev-list --count origin/main..main` 核对）；**未推送**。
 
 ---
 
