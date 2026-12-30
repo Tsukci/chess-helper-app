@@ -8,6 +8,10 @@ on:
 jobs:
   windows-check:
     runs-on: windows-latest
+    env:
+      # Windows runner 默认控制台编码不是 UTF-8，loguru 写中文日志会抛 charmap 异常
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +29,8 @@ jobs:
             onnxruntime==1.23.2 `
             pillow==11.2.1 `
             ImageHash==4.3.1 `
-            loguru==0.8.0
+            loguru==0.8.0 `
+            mss==10.0.0
 
       - name: Syntax check (py_compile)
         shell: pwsh
