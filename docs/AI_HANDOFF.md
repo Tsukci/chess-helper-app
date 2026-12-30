@@ -897,3 +897,12 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 - 用户要求「那个数字不要了，简洁一点」：移除 `param_label`（原显示 depth 数字的 QLabel）及 tooltip/value 同步引用，滑条因此更宽；`快`/`强` 小标签与完整 tooltip 保留。`QSlider#paramSlider` 样式不变。
 - 验证：`unittest` 220 项 OK；离屏冒烟通过（默认 20 → 54 写盘 `depth=54`、13 写盘 `depth=13`，无数字控件），截图 `_live4/slider_light.png`。
+
+### 2026-12-30 21:55：修复 GitHub Actions CI（首次跑到我们推送的提交）
+
+- 背景：推到 GitHub 后 Gmail 收到 3 封 `Run failed: CI - main`（bbe756c / 083d4a2 / c29254c），检查 Actions 日志确认是 CI 环境问题、不是本地回归：
+  1. `tests/test_grid_guard.py` 导入 `app.chess.board_locator` → `import mss`，但 `.github/workflows/ci.yml` 的依赖安装列表漏了 `mss` → `ModuleNotFoundError`（Ran 205 vs 本地 220）；
+  2. Windows runner 控制台默认编码不是 UTF-8，`test_auto_player` 3 项断言失败：loguru 写中文日志抛 `UnicodeEncodeError: 'charmap' codec can't encode ...`（`_fail` 内部日志异常被吞，notify 列表为空）。
+- 修复（commit `e0f1743`，只改 `.github/workflows/ci.yml`）：`pip install` 增加 `mss==10.0.0`；job 级 `env: PYTHONUTF8: '1'`、`PYTHONIOENCODING: utf-8`。不改产品代码、不改本地测试。
+- 推送后 CI 结果：run `52763336231`（e0f1743）**completed success**，GitHub Actions 变绿；`ci.yml` 修复已推送到 origin/main。
+
