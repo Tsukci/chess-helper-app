@@ -891,4 +891,4 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 - 提交：`d96087d` feat(ui): replace engine depth +/- buttons with a left-fast/right-max strength slider（`app/chess/engine.py`、`app/ui/main_window.py`、`app/themes/light.qss`、`app/themes/dark.qss`、`tests/test_engine_budget.py`）；本段 docs 更新另提交一次。
 - 验证：`unittest` **220 项 OK**；`py_compile` 通过；离屏冒烟通过（详见 §6.15）。
-- 本次按用户明确要求推送到 GitHub（`git push` 走 12-26 记录的 SOCKS5 单命令代理，不改全局 git config、不动 v2rayN）；推送结果见下一行记录。
+- 本次按用户明确要求推送到 GitHub（`git push` 走 12-26 记录的 SOCKS5 单命令代理，不改全局 git config、不动 v2rayN）：**2026-12-30 20:06 推送成功**，`5e53d78..bbe756c  main -> main`（一次推完本地领先的 32 个提交，含巡查 `1c3f7ae`/`a768326`、滑条 `d96087d`、docs `bbe756c`）；本条推送记录提交随后再推一次，推完 `origin/main` 与本地一致。
