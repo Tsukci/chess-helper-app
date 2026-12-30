@@ -246,15 +246,6 @@ class MainWindow(QMainWindow):
         self.param_slider.valueChanged.connect(self.on_param_slider_changed)
         param_layout.addWidget(self.param_slider, 1)
 
-        self.param_label = QLabel(str(depth_value))
-        self.param_label.setAlignment(Qt.AlignCenter)
-        self.param_label.setFixedHeight(35)
-        self.param_label.setFixedWidth(30)
-        self.param_label.setObjectName("paramLabel")
-        # 移除内联样式，使用主题样式表
-        self.param_label.setStyleSheet("")
-        param_layout.addWidget(self.param_label)
-
         self.param_strong_label = QLabel("强")
         self.param_strong_label.setFont(QFont("Arial", 9))
         self.param_strong_label.setFixedWidth(16)
@@ -436,7 +427,6 @@ class MainWindow(QMainWindow):
             from app.chess.engine import describe_strength_slider
             hint = describe_strength_slider(context.get_engine_params())
             for w in (getattr(self, "param_slider", None),
-                      getattr(self, "param_label", None),
                       getattr(self, "param_fast_label", None),
                       getattr(self, "param_strong_label", None)):
                 if w is not None:
@@ -452,7 +442,6 @@ class MainWindow(QMainWindow):
             self.param_slider.blockSignals(True)
             self.param_slider.setValue(depth_value)
             self.param_slider.blockSignals(False)
-        self.param_label.setText(str(depth_value))
         engine_params = context.get_engine_params()
         if (engine_params.get("depth") != str(depth_value)
                 or engine_params.get("goParam") != "depth"):

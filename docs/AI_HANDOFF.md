@@ -395,7 +395,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 **界面精简（`ui/main_window.py` 约 1558 → 1350 行）**
 - 中间行：`开始`（`start_btn`，stretch 2）+ `自动走子：关/开`（`auto_play_btn`，checkable，objectName `secondary`）。
-- 底行：`退出`、`定位`（`reposition_btn`，两点手动定位）、强度滑条 `param_slider`（QSlider，depth 13–54；左端 `快`=2 秒下限、右端 `强`=顶格 8 秒上限，拖动写回 `depth` 并强制 `goParam=depth`；档位数字 `param_label`；tooltip 由 `describe_strength_slider` 显示方向语义与实际计时）。
+- 底行：`退出`、`定位`（`reposition_btn`，两点手动定位）、强度滑条 `param_slider`（QSlider，depth 13–54；左端 `快`=2 秒下限、右端 `强`=顶格 8 秒上限，拖动写回 `depth` 并强制 `goParam=depth`；不显示档位数字；tooltip 由 `describe_strength_slider` 显示方向语义与实际计时）。
 - 删掉的控件/菜单：棋盘皮肤按钮与菜单、换边（侧锁）菜单、设置菜单（连续/定时/参数模式）、`manual_refresh`、`变招` 等；`__init__` 读到 `goParam != "depth"` 会自动改回 `depth` 并保存。
 - 配置：`app/json/game_config.json` 去掉 `analysis_mode`，新增 `"auto_play": false`；`board_index/theme/side_lock` 无 UI 入口但保留兜底生效（见 CONFIG.md）。旧运行时配置里的 `analysis_mode` 被忽略，下次保存自然消失。
 
@@ -633,7 +633,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 ### 6.15 2026-12-30 晚：引擎强度参数改成滑条（左快右强、最右顶格）
 
 - 提交：`d96087d` feat(ui): replace engine depth +/- buttons with a left-fast/right-max strength slider。
-- 界面：底栏原 `−` / 数字 / `+` 换成 `QSlider`（`param_slider`，objectName `paramSlider`，范围 depth **13–54**）+ 左端「快」/ 右端「强」小标签（`paramHint`）+ 档位数字 `param_label`；拖动一步写回 `engine_params.depth`（`goParam` 强制 `depth`，与原按钮一致），同值不重复写盘。tooltip 改由 `describe_strength_slider` 生成：「强度滑条：往左越快、往右越强，最右为顶格｜depth N（引擎搜索深度约 N 层/半步）→ 思考 x–y 秒」，到 54 时额外提示「已到顶格 / 已到时间上限」。
+- 界面：底栏原 `−` / 数字 / `+` 换成 `QSlider`（`param_slider`，objectName `paramSlider`，范围 depth **13–54**）+ 左端「快」/ 右端「强」小标签（`paramHint`），不显示档位数字（用户要求去掉，保持简洁）；拖动一步写回 `engine_params.depth`（`goParam` 强制 `depth`，与原按钮一致），同值不重复写盘。tooltip 改由 `describe_strength_slider` 生成：「强度滑条：往左越快、往右越强，最右为顶格｜depth N（引擎搜索深度约 N 层/半步）→ 思考 x–y 秒」，到 54 时额外提示「已到顶格 / 已到时间上限」。
 - 语义对齐（`app/chess/engine.py`）：新增 `SLIDER_MIN_DEPTH=13`（13×150=1950 → 钳到 2000 ms，最快）、`SLIDER_MAX_DEPTH=54`（54×150=8100 → 钳到 8000 ms，顶格；53 只有 7950 ms 差 50 ms 不到顶，所以上界取 54）、`clamp_slider_depth()`、`describe_strength_slider()`。滑条范围只覆盖实际有效区间，不再有「调到 1–13 没区别 / 调到 54–200 没区别」的死区；旧配置里范围外的 depth 启动时自动归一化保存。
 - 主题：`light.qss` / `dark.qss` 删除 `QPushButton#paramBtn`，新增 `QSlider#paramSlider`（左侧已填充进度条 + 圆角手柄，浅色 #4876AA / 深色 #5C86B8）与 `QLabel#paramHint`。
 - 验证：`unittest` **220 项 OK**（`tests/test_engine_budget.py` 新增 4 项：滑条上下界对应 2 s/8 s、右移预算单调不减、`clamp_slider_depth`、`describe_strength_slider` 文案）；`py_compile` 通过；离屏冒烟（临时 `APPDATA`，`APPDATA` 不污染真实配置）确认 range 13–54、默认 20、拖到 54 写盘 `depth=54` 且 tooltip 出现「已到顶格」、拖到 13 写盘 `depth=13`，浅/深色截图各一张（`_live4/slider_light.png`、`slider_dark.png`）。
@@ -892,3 +892,8 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 提交：`d96087d` feat(ui): replace engine depth +/- buttons with a left-fast/right-max strength slider（`app/chess/engine.py`、`app/ui/main_window.py`、`app/themes/light.qss`、`app/themes/dark.qss`、`tests/test_engine_budget.py`）；本段 docs 更新另提交一次。
 - 验证：`unittest` **220 项 OK**；`py_compile` 通过；离屏冒烟通过（详见 §6.15）。
 - 本次按用户明确要求推送到 GitHub（`git push` 走 12-26 记录的 SOCKS5 单命令代理，不改全局 git config、不动 v2rayN）：**2026-12-30 20:06 推送成功**，`5e53d78..bbe756c  main -> main`（一次推完本地领先的 32 个提交，含巡查 `1c3f7ae`/`a768326`、滑条 `d96087d`、docs `bbe756c`）；本条推送记录提交随后再推一次，推完 `origin/main` 与本地一致。
+
+### 2026-12-30 20:09：滑条去掉档位数字
+
+- 用户要求「那个数字不要了，简洁一点」：移除 `param_label`（原显示 depth 数字的 QLabel）及 tooltip/value 同步引用，滑条因此更宽；`快`/`强` 小标签与完整 tooltip 保留。`QSlider#paramSlider` 样式不变。
+- 验证：`unittest` 220 项 OK；离屏冒烟通过（默认 20 → 54 写盘 `depth=54`、13 写盘 `depth=13`，无数字控件），截图 `_live4/slider_light.png`。
