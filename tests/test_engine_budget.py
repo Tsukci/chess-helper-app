@@ -5,7 +5,11 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.chess.engine import (
+    SLIDER_MAX_DEPTH,
+    SLIDER_MIN_DEPTH,
+    clamp_slider_depth,
     describe_engine_budget,
+    describe_strength_slider,
     parse_multipv_scores,
     resolve_go_command,
     think_range_ms,
@@ -55,6 +59,34 @@ class TestEngineBudget(unittest.TestCase):
         self.assertEqual(think_range_ms({"depth": "1", "goParam": "depth"}), (1200, 3500))
         # 基础预算很大时上限钳到 9000ms
         self.assertEqual(think_range_ms({"depth": "200", "goParam": "depth"}), (4400, 9000))
+
+    def test_strength_slider_bounds_cover_full_effective_range(self):
+        # 滑条最左 = 最快（2 秒下限），最右 = 顶格（8 秒上限）；范围外都无实际差别
+        self.assertEqual(SLIDER_MIN_DEPTH, 13)
+        self.assertEqual(SLIDER_MAX_DEPTH, 54)
+        self.assertEqual(resolve_go_command({"depth": str(SLIDER_MIN_DEPTH), "goParam": "depth"}),
+                         ("movetime", "2000"))
+        self.assertEqual(resolve_go_command({"depth": str(SLIDER_MAX_DEPTH), "goParam": "depth"}),
+                         ("movetime", "8000"))
+        # 越往右基础预算单调不减（右=更强）
+        budgets = [int(resolve_go_command({"depth": str(d), "goParam": "depth"})[1])
+                   for d in range(SLIDER_MIN_DEPTH, SLIDER_MAX_DEPTH + 1)]
+        self.assertEqual(budgets, sorted(budgets))
+
+    def test_clamp_slider_depth(self):
+        self.assertEqual(clamp_slider_depth(1), SLIDER_MIN_DEPTH)
+        self.assertEqual(clamp_slider_depth(20), 20)
+        self.assertEqual(clamp_slider_depth(53), 53)
+        self.assertEqual(clamp_slider_depth(200), SLIDER_MAX_DEPTH)
+        self.assertEqual(clamp_slider_depth("abc"), 20)
+        self.assertEqual(clamp_slider_depth(None), 20)
+
+    def test_describe_strength_slider(self):
+        hint = describe_strength_slider({"depth": "20", "goParam": "depth"})
+        self.assertIn("往左越快", hint)
+        self.assertIn("往右越强", hint)
+        self.assertIn("1.6–5.2 秒", hint)
+        self.assertIn("顶格", describe_strength_slider({"depth": "53", "goParam": "depth"}))
 
 
 class TestParseMultipvScores(unittest.TestCase):

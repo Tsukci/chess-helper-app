@@ -28,6 +28,11 @@ logger = get_logger(__name__)
 DEPTH_MS_PER_UNIT = 150
 DEPTH_MIN_MOVETIME_MS = 2000
 DEPTH_MAX_MOVETIME_MS = 8000
+# 界面强度滑条的 depth 范围：只覆盖实际有效区间（再低也是 2 秒下限，再高也是 8 秒上限）。
+# 最左 = 最快（2 秒基础预算），最右 = 顶格（8 秒基础预算）。
+SLIDER_MIN_DEPTH = max(1, DEPTH_MIN_MOVETIME_MS // DEPTH_MS_PER_UNIT)   # 13 -> 1950ms 钳到 2000ms
+# 向上取整：53*150=7950 还差 50ms 到顶，54*150=8100 才会被钳成正好 8000（顶格）
+SLIDER_MAX_DEPTH = max(SLIDER_MIN_DEPTH, -(-DEPTH_MAX_MOVETIME_MS // DEPTH_MS_PER_UNIT))  # 54 -> 8000ms
 MOVETIME_MIN_MS = 1000
 MOVETIME_MAX_MS = 60000
 DEFAULT_MOVETIME_MS = 3000
@@ -78,6 +83,26 @@ def think_range_ms(engine_params=None) -> Tuple[int, int]:
         return int(max(THINK_MIN_MS, min(THINK_MAX_MS, round(ms))))
 
     return _clamp(base * THINK_EASY_FACTOR), _clamp(base * THINK_HARD_FACTOR)
+
+
+def clamp_slider_depth(value) -> int:
+    """把任意配置里的 depth 规整到界面强度滑条的取值范围（最左=最快，最右=顶格）。"""
+    try:
+        depth = int(float(value))
+    except (TypeError, ValueError):
+        depth = 20
+    return max(SLIDER_MIN_DEPTH, min(SLIDER_MAX_DEPTH, depth))
+
+
+def describe_strength_slider(engine_params=None) -> str:
+    """强度滑条的悬停说明：方向语义 + 当前档位对应的思考时间。"""
+    params = engine_params or {}
+    depth = clamp_slider_depth(params.get("depth", 20))
+    at_cap = "（已到顶格）" if depth >= SLIDER_MAX_DEPTH else ""
+    return (
+        f"强度滑条：往左越快、往右越强，最右为顶格{at_cap}｜"
+        f"{describe_engine_budget({**params, 'goParam': 'depth', 'depth': str(depth)})}"
+    )
 
 
 def describe_engine_budget(engine_params=None) -> str:

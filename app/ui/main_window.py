@@ -4,7 +4,7 @@ import threading
 import sys
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QApplication, QSizePolicy,
-                             QMenu, QInputDialog)
+                             QMenu, QInputDialog, QSlider)
 from PySide6.QtCore import Qt, QPoint, QTimer, QEvent, QObject, Signal, QByteArray
 import json
 import subprocess
@@ -213,38 +213,57 @@ class MainWindow(QMainWindow):
         self.reposition_btn.clicked.connect(self.on_reposition)
         control_layout.addWidget(self.reposition_btn, 1)
         
-        # 引擎参数：只保留 depth 强度调整（实际耗时换算见悬停提示）
+        # 引擎强度滑条：越往左越快（弱），越往右越厉害，最右边为顶格（8 秒上限）
+        # （只调 depth 并把 goParam 强制为 depth；实际耗时换算见悬停提示）
+        from app.chess.engine import (SLIDER_MIN_DEPTH, SLIDER_MAX_DEPTH,
+                                      clamp_slider_depth)
         param_layout = QHBoxLayout()
         param_layout.setSpacing(self.spacing_tight)
-        
-        self.decrease_btn = QPushButton("−")
-        self.decrease_btn.setFixedSize(20, 35) 
-        self.decrease_btn.setFont(QFont("Arial", 16))
-        self.decrease_btn.setObjectName("paramBtn")
-        # 移除内联样式，使用主题样式表
-        self.decrease_btn.setStyleSheet("")
-        self.decrease_btn.clicked.connect(self.on_decrease_param)
-        param_layout.addWidget(self.decrease_btn)
-        
-        self.param_label = QLabel(str(self.engine_params.get("depth", "20")))
+
+        self.param_fast_label = QLabel("快")
+        self.param_fast_label.setFont(QFont("Arial", 9))
+        self.param_fast_label.setFixedWidth(16)
+        self.param_fast_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.param_fast_label.setObjectName("paramHint")
+        param_layout.addWidget(self.param_fast_label)
+
+        raw_depth = self.engine_params.get("depth", "20")
+        depth_value = clamp_slider_depth(raw_depth)
+        if str(depth_value) != str(raw_depth).strip():
+            # 旧配置的 depth 可能在滑条范围外（<13 或 >53，实际都已是 2s/8s 封顶），归一化保存
+            self.engine_params["depth"] = str(depth_value)
+            self.engine_params["goParam"] = "depth"
+            context.update_engine_params(self.engine_params)
+
+        self.param_slider = QSlider(Qt.Horizontal)
+        self.param_slider.setObjectName("paramSlider")
+        self.param_slider.setRange(SLIDER_MIN_DEPTH, SLIDER_MAX_DEPTH)
+        self.param_slider.setSingleStep(1)
+        self.param_slider.setPageStep(5)
+        self.param_slider.setFixedHeight(35)
+        self.param_slider.setMinimumWidth(70)
+        self.param_slider.setValue(depth_value)
+        self.param_slider.valueChanged.connect(self.on_param_slider_changed)
+        param_layout.addWidget(self.param_slider, 1)
+
+        self.param_label = QLabel(str(depth_value))
         self.param_label.setAlignment(Qt.AlignCenter)
         self.param_label.setFixedHeight(35)
+        self.param_label.setFixedWidth(30)
         self.param_label.setObjectName("paramLabel")
         # 移除内联样式，使用主题样式表
         self.param_label.setStyleSheet("")
-        self._update_param_hint()
         param_layout.addWidget(self.param_label)
-        
-        self.increase_btn = QPushButton("+")
-        self.increase_btn.setFixedSize(20, 35) 
-        self.increase_btn.setFont(QFont("Arial", 16))
-        self.increase_btn.setObjectName("paramBtn")
-        # 移除内联样式，使用主题样式表
-        self.increase_btn.setStyleSheet("")
-        self.increase_btn.clicked.connect(self.on_increase_param)
-        param_layout.addWidget(self.increase_btn)
-        
-        control_layout.addLayout(param_layout, 3)  # Stretch factor 3 (Most space for value)
+
+        self.param_strong_label = QLabel("强")
+        self.param_strong_label.setFont(QFont("Arial", 9))
+        self.param_strong_label.setFixedWidth(16)
+        self.param_strong_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.param_strong_label.setObjectName("paramHint")
+        param_layout.addWidget(self.param_strong_label)
+
+        self._update_param_hint()
+        control_layout.addLayout(param_layout, 3)  # Stretch factor 3
 
         # Kimi 余额（后台异步查询，不阻塞界面；点击可手动刷新）
         self.kimi_balance_btn = QPushButton("Kimi --")
@@ -412,35 +431,34 @@ class MainWindow(QMainWindow):
 
     
     def _update_param_hint(self):
-        """悬停提示：说明当前参数实际对应的思考时间（depth 会换算成限时预算）。"""
+        """悬停提示：滑条方向语义 + 当前档位实际对应的思考时间。"""
         try:
-            from app.chess.engine import describe_engine_budget
-            self.param_label.setToolTip(describe_engine_budget(context.get_engine_params()))
+            from app.chess.engine import describe_strength_slider
+            hint = describe_strength_slider(context.get_engine_params())
+            for w in (getattr(self, "param_slider", None),
+                      getattr(self, "param_label", None),
+                      getattr(self, "param_fast_label", None),
+                      getattr(self, "param_strong_label", None)):
+                if w is not None:
+                    w.setToolTip(hint)
         except Exception:
             pass
 
-    def on_increase_param(self):
-        """增加 depth 强度"""
+    def on_param_slider_changed(self, value):
+        """强度滑条：越往左越快（弱），越往右越厉害，最右为顶格（8 秒上限）。"""
+        from app.chess.engine import clamp_slider_depth
+        depth_value = clamp_slider_depth(value)
+        if depth_value != value:
+            self.param_slider.blockSignals(True)
+            self.param_slider.setValue(depth_value)
+            self.param_slider.blockSignals(False)
+        self.param_label.setText(str(depth_value))
         engine_params = context.get_engine_params()
-        param_value = int(engine_params.get("depth", 20))
-        if param_value < 200:
-            param_value += 1
-        engine_params["depth"] = str(param_value)
-        engine_params["goParam"] = "depth"
-        context.update_engine_params(engine_params)
-        self.param_label.setText(str(param_value))
-        self._update_param_hint()
-
-    def on_decrease_param(self):
-        """减少 depth 强度"""
-        engine_params = context.get_engine_params()
-        param_value = int(engine_params.get("depth", 20))
-        if param_value > 1:
-            param_value -= 1
-        engine_params["depth"] = str(param_value)
-        engine_params["goParam"] = "depth"
-        context.update_engine_params(engine_params)
-        self.param_label.setText(str(param_value))
+        if (engine_params.get("depth") != str(depth_value)
+                or engine_params.get("goParam") != "depth"):
+            engine_params["depth"] = str(depth_value)
+            engine_params["goParam"] = "depth"
+            context.update_engine_params(engine_params)
         self._update_param_hint()
 
     # ---------- 自动走子（自动点击棋盘） ----------

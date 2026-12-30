@@ -143,32 +143,40 @@ QPushButton#tertiary:pressed {
     padding: 2px 7px 0px 9px;
 }
 
-/* 参数调节按钮 */
-QPushButton#paramBtn {
-    background-color: #D1D8E0;
-    color: #2F3640;
-    
-    border-style: solid;
-    border-width: 1px;
-    border-top-color: #EAF0F6;
-    border-left-color: #D1D8E0;
-    border-right-color: #D1D8E0;
-    border-bottom-color: #A4B0BE;
-
+/* 强度滑条（左快右强） */
+QSlider#paramSlider {
+    background: transparent;
+}
+QSlider#paramSlider::groove:horizontal {
+    height: 6px;
+    background: #D1D8E0;
+    border-radius: 3px;
+}
+QSlider#paramSlider::sub-page:horizontal {
+    background: #4876AA;
+    border-radius: 3px;
+}
+QSlider#paramSlider::add-page:horizontal {
+    background: #D1D8E0;
+    border-radius: 3px;
+}
+QSlider#paramSlider::handle:horizontal {
+    background: #FFFFFF;
+    border: 2px solid #4876AA;
+    width: 14px;
+    margin: -7px 0px;
     border-radius: 8px;
-    padding: 0px;
-    margin: 0px;
 }
-
-QPushButton#paramBtn:hover {
-    background-color: #DEE4EA;
-    border-top-color: #FFFFFF;
+QSlider#paramSlider::handle:horizontal:hover {
+    border-color: #2D4067;
 }
-
-QPushButton#paramBtn:pressed {
-    background-color: #BCC3CC;
-    border-top-color: #99A3B0;
-    border-bottom-color: #DEE4EA;
+QSlider#paramSlider::handle:horizontal:pressed {
+    background: #4876AA;
+}
+QLabel#paramHint {
+    color: #7A869A;
+    background: transparent;
+    border: none;
 }
 
 /* 菜单样式 */
