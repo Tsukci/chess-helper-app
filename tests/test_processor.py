@@ -424,5 +424,80 @@ class TestIllegalStormBecomesSettlement(unittest.TestCase):
         self.assertIn(MessageType.NON_GAME_SCREEN, [m.type for m in self.published])
 
 
+class TestCrossInstanceStaleInvalidation(unittest.TestCase):
+    """ChessProcess 每结果新建实例时，新请求仍必须让旧请求的 is_stale() 立即失效。"""
+
+    def test_second_request_aborts_first_across_instances(self):
+        processor_mod.reset_stability()
+        self.addCleanup(processor_mod.reset_stability)
+        published = []
+        orig_publish = message_bus.publish
+        message_bus.publish = lambda msg: published.append(msg)
+        self.addCleanup(setattr, message_bus, "publish", orig_publish)
+
+        board1 = _start_rows()
+        board2 = [row[:] for row in board1]
+        board2[6][0] = "-"
+        board2[5][0] = "P"
+        fen1, _ = utils.convert_array_to_fen(board1, True)
+        fen2, _ = utils.convert_array_to_fen(board2, True)
+        checker = _FakeChecker()
+        checker.is_red = True
+        checker.in_settlement_screen = False
+        checker.last_pvs = None
+
+        state_lock = threading.Lock()
+        shared = {"calls": 0, "first_started": threading.Event(),
+                  "aborted_fens": [], "second_done": threading.Event()}
+
+        class _Engine:
+            def analyze_with_pace(self, fen, side, *, abort_check=None, **kwargs):
+                with state_lock:
+                    shared["calls"] += 1
+                    idx = shared["calls"]
+                if idx == 1:
+                    shared["first_started"].set()
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if abort_check and abort_check():
+                            shared["aborted_fens"].append(fen)
+                            return {"move": "", "fen": fen, "pvs": [], "aborted": True}
+                        time.sleep(0.01)
+                    return {"move": "h2e2", "fen": fen, "pvs": ["h2e2"], "aborted": False}
+                shared["second_done"].set()
+                return {"move": "b2e2", "fen": fen, "pvs": ["b2e2"], "aborted": False}
+
+            def stop_analysis(self):
+                pass
+
+        engine = _Engine()
+
+        def make_proc():
+            p = ChessProcess.__new__(ChessProcess)
+            p.checker = checker
+            p.engine = engine
+            p.history = SimpleNamespace(clear=lambda: None, get_moves_str=lambda: "")
+            p.context = SimpleNamespace(base_fen=None, get_engine_params=lambda: {"depth": "13", "goParam": "depth"})
+            p._analysis_seq = 0
+            p.recognizer = None
+            return p
+
+        st1 = SimpleNamespace(board_array=board1, board_status=SimpleNamespace(is_new_game=False))
+        st2 = SimpleNamespace(board_array=board2, board_status=SimpleNamespace(is_new_game=False))
+        make_proc()._get_engine_move(fen1, "", st1, None)
+        self.assertTrue(shared["first_started"].wait(2.0))
+        make_proc()._get_engine_move(fen2, "", st2, None)
+        self.assertTrue(shared["second_done"].wait(2.0))
+
+        # 若 is_stale 跨实例失效，第一条调用会卡满 2.0s 而不是立刻 abort
+        deadline = time.time() + 1.0
+        while time.time() < deadline and fen1 not in shared["aborted_fens"]:
+            time.sleep(0.02)
+        self.assertIn(fen1, shared["aborted_fens"])
+        move_codes = [m for m in published if m.type == MessageType.MOVE_CODE]
+        self.assertEqual(len(move_codes), 1)
+        self.assertEqual(move_codes[0].kwargs["board_array"], board2)
+
+
 if __name__ == "__main__":
     unittest.main()

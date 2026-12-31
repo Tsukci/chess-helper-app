@@ -329,8 +329,8 @@ class PatrolController:
     # ---------- 主循环入口 ----------
 
     def tick(self):
-        self._refresh_interval()
         """检查一次并至多执行一个恢复动作（由后台线程每 ~2 秒调用）。"""
+        self._refresh_interval()
         now = self._now()
         try:
             enabled = bool(self._enabled_check())

@@ -14,7 +14,7 @@ from app.chess.hash_checker import filter_stable_frame
 logger = get_logger(__name__)
 
 
-# 识别队列上限：处理速度跟不上 5.5 帧/秒的截图速度时，丢弃最旧未处理帧，
+# 识别队列上限：处理速度跟不上约 8 帧/秒（0.12s 间隔）的截图速度时，丢弃最旧未处理帧，
 # 避免队列无限积压（每帧约 2 MB）造成内存上涨和推荐延迟越来越大。
 MAX_PENDING_FRAMES = 4
 

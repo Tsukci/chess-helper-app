@@ -147,6 +147,22 @@ def wait_for_board_stable(snapshot, *, min_frames: int = STABLE_MIN_FRAMES,
         time.sleep(0.05)
 
 
+# ---- 引擎分析代次（跨实例共享：handler 每条结果都新建 ChessProcess，放实例属性会导致 is_stale 永远为假） ----
+_ANALYSIS_SEQ_LOCK = threading.Lock()
+_ANALYSIS_SEQ = [0]
+
+
+def next_analysis_seq() -> int:
+    with _ANALYSIS_SEQ_LOCK:
+        _ANALYSIS_SEQ[0] += 1
+        return _ANALYSIS_SEQ[0]
+
+
+def current_analysis_seq() -> int:
+    with _ANALYSIS_SEQ_LOCK:
+        return _ANALYSIS_SEQ[0]
+
+
 # ---- 非法局面风暴雨计数（跨帧共享；ChessProcess 每帧新建实例，不能放实例属性） ----
 _ILLEGAL_LOCK = threading.Lock()
 _ILLEGAL_STATE = {"prev": None, "same_since": 0.0, "storm_start": 0.0, "last_log": 0.0,
@@ -869,12 +885,12 @@ class ChessProcess:
         logger.debug(f"  VerifyFEN: {verify_fen}")
         logger.debug(f"  Moves: {moves}")
         
-        # 4. 定义后台任务
-        self._analysis_seq += 1
-        analysis_seq = self._analysis_seq
+        # 4. 定义后台任务（代次存模块级共享变量：ChessProcess 每条结果新建实例，实例属性无法跨请求作废旧分析）
+        analysis_seq = next_analysis_seq()
+        self._analysis_seq = analysis_seq  # 仅保留作调试观察；is_stale 一律读模块级计数
 
         def is_stale():
-            return analysis_seq != self._analysis_seq
+            return analysis_seq != current_analysis_seq()
 
         def run_analysis():
             try:
