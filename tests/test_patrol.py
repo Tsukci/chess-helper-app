@@ -212,9 +212,24 @@ class TestPatrolBasics(PatrolTestBase):
         self.detections = {"match_ended": (400.0, 670.0, 0.99, 1.0)}
         p.tick()
         self.assertEqual(p.status()["stage"], 2)
-        p.note_activity("自动续局点击")
+        p.note_activity("已确认落子")
         self.assertEqual(p.status()["stage"], 0)
         self.assertEqual(p.status()["screen_actions"], 0)
+
+    def test_rematch_clicks_do_not_starve_l2_modal_handling(self):
+        """盲点「再来一局」（按钮被比赛结束弹窗挡住）不能重置停滞计时，L2 必须照常点「确定」。"""
+        p = self.make_patrol()
+        self.detections = {"match_ended": (400.0, 670.0, 0.99, 1.0)}
+        p.tick()
+        # 模拟续局每 10 秒点一次「再来一局」，但弹窗一直没被关掉
+        for _ in range(16):
+            self.clock.advance(10)
+            p.note_rematch_click()
+            p.tick()
+        st = p.status()
+        self.assertGreaterEqual(st["screen_actions"], 1)  # 已进入 L2 并点击「确定」
+        self.assertTrue(self.clicker.clicks)  # 实际发出了屏幕点击
+        self.assertNotIn("巡查: 对局已恢复", self.notifications)  # 不是被盲点重置掉
 
     def test_interval_provider_applied_and_derives_thresholds(self):
         p = self.make_patrol()

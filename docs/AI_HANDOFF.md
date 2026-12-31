@@ -933,4 +933,5 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 2026-12-31：提速（ca9741b）+ 代次作废/文档加固推送
 
-- 本地 `ca9741b`（合并搜索提速）+ `d7a53a4`（代次作废/docstring）+ `fccfe19`（README）+ 本次 docs commit；按用户要求推送到 GitHub（SOCKS5 单命令代理，不改全局 git config、不动 v2rayN），CI 结果见随后补记。
+- 本地 `ca9741b`（合并搜索提速）+ `d7a53a4`（代次作废/docstring）+ `fccfe19`（README）+ `d44f3e8`（docs）已推送；GitHub Actions CI run `52924987183`（d44f3e8）**completed success**，`origin/main` 与本地一致。
+- **重启实跑发现联动 bug 并修复（本次 commit）**：`RematchController` 在结算「比赛已结束，点击“确认”返回大厅」模态框后方的「再来一局」盲点（弹窗拦截，点了没用），`main_window._rematch_loop` 每次点击都调 `patrol.note_activity("自动续局点击")` 刷新巡查 `_last_progress` → 停滞时钟永远到不了 L2（150s）→ L2 永远不去点「确定」→ 续局继续盲点死循环。修复：新增 `patrol.note_rematch_click()` 只写取证事件环不重置计时；`note_activity` 仅留给真实进展。`tests/test_patrol.py` 更新 1 项并新增 `test_rematch_clicks_do_not_starve_l2_modal_handling`（模拟每 10s 盲点续局，验证 L2 仍按时点「确定」）。**unittest 227 项 OK**。

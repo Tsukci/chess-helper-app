@@ -638,8 +638,9 @@ class MainWindow(QMainWindow):
             try:
                 clicked = self.rematch.tick()
                 if clicked:
-                    # 续局/关弹窗/段位返回等点击都属于「有进展」，刷新巡查停滞计时
-                    self.patrol.note_activity("自动续局点击")
+                    # 续局点击可能被结算「确定」等弹窗挡住，不等于棋局推进：
+                    # 只记取证事件，不重置巡查停滞计时，否则会饿死 L2 弹窗处理（2026-12-31 实局复现）
+                    self.patrol.note_rematch_click()
             except Exception as e:
                 print(f"自动续局检查失败: {e}", flush=True)
             self._rematch_stop_event.wait(1.0)

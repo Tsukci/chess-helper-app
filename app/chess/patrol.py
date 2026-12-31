@@ -247,10 +247,18 @@ class PatrolController:
             self._mark_progress_locked(now, "棋子变化")
 
     def note_activity(self, kind: str = "活动"):
-        """自动走子 / 自动续局做了一次有效点击等：同样视为有进展。"""
+        """确认对局有真实进展时调用（如已确认落子）。
+
+        注意：普通按钮点击（尤其可能点在被弹窗遮挡处的「再来一局」）绝不能调它，
+        否则盲点一次就刷新停滞计时，L2 永远轮不到处理弹窗。改用 note_event / note_rematch_click。
+        """
         now = self._now()
         with self._lock:
             self._mark_progress_locked(now, str(kind or "活动"))
+
+    def note_rematch_click(self):
+        """自动续局做了一次按钮点击：只记录到取证事件环，不重置棋子停滞计时。"""
+        self.note_event("自动续局: 已执行按钮点击（不重置停滞计时）")
 
     def note_event(self, text: str):
         """把外部关键事件（如自动走子失败文案）记入巡查事件环，供工单取证。"""
