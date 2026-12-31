@@ -44,7 +44,7 @@
 
 ```
 微信小程序 JJ象棋 窗口（屏幕画面）
-        │  mss 按 regions.board / 实时窗口比例截图（约 5.5 帧/秒，0.18s 间隔）
+        │  mss 按 regions.board / 实时窗口比例截图（约 8 帧/秒，0.12s 间隔）
         ▼
 process_queue（多线程 worker：proc-0 / proc-1）
         │  recognizer._recognize_pieces：9×10 格裁剪 → ONNX 批量分类（16 类）
@@ -68,7 +68,7 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 |---|---|---|
 | `MainThread` | `app/main.py::main` → `MainWindow` | Qt 事件循环；`paintEvent`（`board_display.py:132`）等 |
 | `Thread-1 (start_worker)` | `main_window.py:510` → `screenshot.py::main_process_flow` | 初始定位循环、窗口移动监控 `monitor_window_movement`（阻塞式循环） |
-| `Thread-2 (_continuous_capture_worker)` | `screenshot.py:183` | 每 0.18 s 解析实时棋盘区域并截图入队 |
+| `Thread-2 (_continuous_capture_worker)` | `screenshot.py:183` | 每 0.12 s 解析实时棋盘区域并截图入队（周期=处理耗时+0.12s） |
 | `proc-0` / `proc-1` | `processor.py::process_worker`（约 694 行） | 识别 worker；`recognize_batch` / `_mask_hint_overlay` 等热点 |
 | `sort`（实测 2 个） | `processor.py::result_sort_worker`（约 712 行） | 结果排序/去重 |
 | `handler` | `processor.py::result_handler_worker`（约 734 行） | 结果分发到 UI/引擎 |
@@ -86,14 +86,14 @@ checker（局面合法性、轮次、结算/死局 latch、FEN）
 | 文件 | 职责 | 关键入口 / 锚点 |
 |---|---|---|
 | `main.py` | 程序入口；单实例锁（`acquire_instance_lock`，重复启动弹窗退出）、`cv2.setNumThreads(2)`、引擎文件复制、`[startup]` 计时日志、全局线程异常钩子、Qt 启动 | `main()`（约 130 行） |
-| `ui/main_window.py` | 主窗口（约 1350 行，2026-12-28 精简）：中间行「开始」+「自动走子：关/开」（`auto_play_btn`，checkable）；底行「退出」「定位」+ 参数 `−`/数字/`+`（只调 `depth` 1–200）；线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`）、手动两点定位器 `ManualPositioner`、自动走子桥接（`_auto_play_latest_board/_auto_play_board_region/_auto_play_game_titles/_auto_play_notify` 提供依赖，`check_queue` 把 `MOVE_CODE` 交给 `AutoPlayer.submit`） | `MainWindow.__init__`（29）、`on_increase_param/on_decrease_param`（344/356）、`_refresh_auto_play_btn/on_toggle_auto_play`（370/377）、`on_start/on_stop`（401/413）、`check_queue`（484）、`on_reposition`（722）、`_schedule_auto_restart`（752）、`_start_watchdog`（763）、`_auto_restart(reason)`（793）、`on_exit/closeEvent`（909/928）、`ManualPositioner`（991） |
+| `ui/main_window.py` | 主窗口（约 1350 行，2026-12-28 精简）：中间行「开始」+「自动走子：关/开」（`auto_play_btn`，checkable）+「巡查」（`patrol_btn`，右键调巡查间隔）；底行「退出」「定位」+ 强度滑条 `param_slider`（depth 13–54，不显示数字）+ Kimi 余额按钮 `kimi_balance_btn`；线程启停、窗口几何记忆、**30 分钟自动重启 + 引擎不可恢复自愈重启**（`check_queue` 每 100 ms 查询 `context.consume_app_restart_request()`）、**看门狗拉起**（`_start_watchdog`）、手动两点定位器 `ManualPositioner`、自动走子桥接（`_auto_play_latest_board/_auto_play_board_region/_auto_play_game_titles/_auto_play_notify` 提供依赖，`check_queue` 把 `MOVE_CODE` 交给 `AutoPlayer.submit`） | `MainWindow.__init__`（29）、`on_param_slider_changed`、`_set_patrol_interval`、`_refresh_kimi_balance`、`_refresh_auto_play_btn/on_toggle_auto_play`（370/377）、`on_start/on_stop`（401/413）、`check_queue`（484）、`on_reposition`（722）、`_schedule_auto_restart`（752）、`_start_watchdog`（763）、`_auto_restart(reason)`（793）、`on_exit/closeEvent`（909/928）、`ManualPositioner`（991） |
 | `chess/auto_player.py` | **自动走子（2026-12-28 新增，约 600 行）**：`move_to_cells(move, is_red)`（红在下 `(9-sr,sc,9-er,ec)`；黑在下 `(sr,8-sc,er,8-ec)`）、`cell_to_screen(row,col,region,board_coords)`（与 `recognizer.map_grid_centers` 同一线性映射，800×900 画布）、`validate_move_on_board`（起点非空且属于我方、终点非己方棋子）、`board_signature/boards_equal`、`WindowsInputAPI`（ctypes：`WindowFromPoint`/`GetAncestor(GA_ROOT)`/`GetWindowTextW`/`EnumWindows`/`GetForegroundWindow`/`SetForegroundWindow`/`BringWindowToTop`/`AttachThreadInput`，非 Windows `available=False`）、`PynputClicker`、`AutoPlayer`（后台线程 `auto-player`；全部外部依赖可注入便于测试） | `AutoPlayer.submit(move, is_red, board, auto_execute=True, difficulty=None, confirm_sec=0.0)`、`_click_delay_range(difficulty)`、`_wait_before_click(board, low, high, confirm_sec)`（等待期间持续采样局面）、`set_enabled/cancel_pending/wait_idle/shutdown`；常量 `CLICK_DELAY_MIN/MAX_SEC=0.90/1.80`（简单）、`CLICK_DELAY_HARD_MIN/MAX_SEC=2.00/3.50`（困难）、`MOVE_SETTLE 0.06–0.14`、`CLICK_HOLD 0.04–0.09`、`BETWEEN_CLICKS_MIN/MAX_SEC=0.22/0.62`、`BOARD_CHANGE_CONFIRM_SEC=0.35`、`RESTORE_DELAY_SEC=0.25`、`VERIFY_TIMEOUT_SEC=3.0`、`MAX_ATTEMPTS=2`、`ACTIVATE_WAIT_SEC=0.25`；界面短句「自动走子: 无法定位棋盘 / 坐标换算失败 / 游戏窗口不可用 / 鼠标控制器不可用」「自动走子未生效,请检查窗口」；成功日志「自动走子: {move} 已点击执行（第 N 次尝试）」 |
 | `ui/board_display.py` | 助手自己的棋盘绘制（棋子、箭头、动画、皮肤底图切换）；`paintEvent` 在 132 行附近 | `BoardDisplay` |
 | `chess/context.py` | 全局单例 `context`（`ChessContext`）：**默认配置+运行时配置叠加**（`merge_config`、`_read_config_file`；`save_config` 只写 `%APPDATA%\ChessHelper\game_config.json`）、重载时复用 `Platform`/ONNX 会话、平台 `Platform`、引擎/识别器/checker/history 锁、`auto_restart_minutes`、`auto_play`（bool，默认 false，持久化；`analysis_mode` 字段已删）、`DEFAULT_ENGINE_PARAMS`、**自愈重启请求**（`request_app_restart` / `consume_app_restart_request`，60 s 冷却 + `last_app_restart.txt` 跨进程冷却）与**看门狗信号文件**（`restart_request_path` / `write_restart_request` / `clear_restart_request`，`RESTART_REQUEST_FILENAME = restart_request.txt`） | `load_config`、`save_config`、模块末尾 `context = get_context()` 及紧随其后的重启请求/信号文件函数 |
 | `chess/board_locator.py` | **最复杂模块（约 1700 行，81 KB）**：窗口查找（Win32/macOS）、DPI 换算、棋盘区域定位、格线/圆盘/Hough 检测、实时区域解析、窗口移动监控 | `find_game_window`（约 250）、`find_window_by_title_windows`（197）、`resolve_current_board_region`（1025）、`_detect_jj_grid`（1071）、`_detect_grid_hough`（1355）、`monitor_window_movement`（1560 附近）、初始定位写 `regions`（993） |
 | `chess/recognizer.py` | 高层识别：9×10 格裁剪、坐标线性映射（800×900 画布，`map_grid_centers`）、ONNX 批量推理、空点/标记点/置信度投票、合法棋子与特殊规则后处理、提示遮罩处理（cv2 掩码 + 1/4 缩略中值背景）、整图奶油色掩码 `_cream_mask` 复用 | `recognize_piece_from_grid`（约 120–430）、`map_grid_centers`、`_cream_mask` / `_disc_center` / `_snap_edge_center`、`_mask_hint_overlay` |
 | `chess/piece_recognizer.py` | ONNX Runtime 封装（16 类，80×80 输入）；**线程限流与关闭自旋的修复点** | `ChessPieceRecognizer.__init__`（8，SessionOptions 在 28–37）、`recognize_batch`（108） |
-| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发；`_get_engine_move` 在分析所用局面上算中文着法，`MOVE_CODE` 的 `kwargs` 带 `is_red`、`auto_execute=True`、`board_array` 快照、`difficulty`、`think_ms`、`confirm_sec` 供自动走子校验/控速（旧 `request_alternative_move`「变招」已删）。**2026-12-29 新增**：时域投票确认帧 `VOTE_CONFIRM_FRAMES=3`；画面稳定度跟踪 `update_stability/get_stable_board_state/wait_for_board_stable/reset_stability`（`STABLE_MIN_FRAMES=3`、`STABLE_MIN_SEC=0.42`、`FORCE_SYNC_STABLE_SEC=1.0`、`FORCE_SYNC_MIN_FRAMES=5`）；跨帧非法风暴状态 `_ILLEGAL_STATE`（`reset_illegal_storm`，修复旧代码把状态放实例属性导致 `same_as_prev` 永不生效的问题）；`run_analysis` 先过稳定闸门 → `engine.probe_position`（0.6 s MultiPV=3）→ `pace.estimate_difficulty/adaptive_think_ms` → `get_bestmove(..., movetime_ms=think_ms)`；强制同步后传 `forced_sync=True`（更长稳定门槛 + `confirm_sec=1.0`） | `start_process_worker`、`_process_image`（`update_stability` 调用点）、`_handle_illegal_board`（强制同步）、`_get_engine_move`（`run_analysis` 内稳定闸门/探测/思考时间）、`_temporal_vote`、`wait_for_board_stable` |
+| `chess/processor.py` | 线程池/队列、识别结果处理、排序与 handler worker、向 checker/引擎分发；`_get_engine_move` 在分析所用局面上算中文着法，`MOVE_CODE` 的 `kwargs` 带 `is_red`、`auto_execute=True`、`board_array` 快照、`difficulty`、`think_ms`、`confirm_sec` 供自动走子校验/控速（旧 `request_alternative_move`「变招」已删）。**2026-12-29 新增**：时域投票确认帧 `VOTE_CONFIRM_FRAMES=3`；画面稳定度跟踪 `update_stability/get_stable_board_state/wait_for_board_stable/reset_stability`（`STABLE_MIN_FRAMES=3`、`STABLE_MIN_SEC=0.25`、`FORCE_SYNC_STABLE_SEC=1.0`、`FORCE_SYNC_MIN_FRAMES=5`）；跨帧非法风暴状态 `_ILLEGAL_STATE`（`reset_illegal_storm`，修复旧代码把状态放实例属性导致 `same_as_prev` 永不生效的问题）；`run_analysis` 先过稳定闸门 → 真实引擎优先 `engine.analyze_with_pace`（单次 MultiPV=3 搜索内到 600ms 调 plan 估难度/目标思考时长，到点 stop 取 bestmove；无该方法的测试替身回退旧 `probe_position`+`get_bestmove`）；代次作废用模块级共享 `next_analysis_seq`/`current_analysis_seq`；强制同步后传 `forced_sync=True`（更长稳定门槛 + `confirm_sec=1.0`） | `start_process_worker`、`_process_image`（`update_stability` 调用点）、`_handle_illegal_board`（强制同步）、`_get_engine_move`（`run_analysis` 内稳定闸门/探测/思考时间）、`_temporal_vote`、`wait_for_board_stable` |
 | `chess/screenshot.py` | 截图采集管理：连续采集线程、重试线程、初始定位主流程（手动刷新 `manual_trigger/manually_capture_once` 已于 2026-12-28 删除） | `ChessCaptureManager.main_process_flow`（55）、`_continuous_capture_worker`（183） |
 | `chess/checker.py` | 局面合法性、轮次（红黑）、走子校验、结算/将死/困毙判定、结算 latch（防止误读永久卡死） | 结算 latch 逻辑见提交 `06b70c0` |
 | `chess/engine.py` | Pikafish UCI 封装：启动/保活/崩溃重启、思考预算换算 `resolve_go_command`（depth→2–8 s 基础预算；movetime 1–60 s）、`think_range_ms`（简单/困难上下限）、`describe_engine_budget`（UI tooltip，显示区间）、`probe_position`（0.6 s MultiPV=3 快速探测，返回 `{'lines','scores','gap'}`，异常/超时返回 `{}`）、`parse_multipv_scores`、`get_bestmove(..., movetime_ms=None)`（不传按配置换算，传了用本轮难度换算值）、FEN/着法解析、bestmove 回调、**`_position` 永远忽略 moves 只发裸 FEN**（根除非法着法致引擎 `CRITICAL ERROR: Illegal move` 退出）、**启动失败自愈判断** `_maybe_request_app_restart`（连续 `RESTART_AFTER_START_FAILURES=2` 次完整失败 + 曾成功过 + exe 存在 → 请求重启助手） | `_get_default_engine_path`、`start`、`_position`、`_maybe_request_app_restart`、`resolve_go_command`、`think_range_ms`、`probe_position`、`get_bestmove` |
@@ -638,6 +638,19 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 主题：`light.qss` / `dark.qss` 删除 `QPushButton#paramBtn`，新增 `QSlider#paramSlider`（左侧已填充进度条 + 圆角手柄，浅色 #4876AA / 深色 #5C86B8）与 `QLabel#paramHint`。
 - 验证：`unittest` **220 项 OK**（`tests/test_engine_budget.py` 新增 4 项：滑条上下界对应 2 s/8 s、右移预算单调不减、`clamp_slider_depth`、`describe_strength_slider` 文案）；`py_compile` 通过；离屏冒烟（临时 `APPDATA`，`APPDATA` 不污染真实配置）确认 range 13–54、默认 20、拖到 54 写盘 `depth=54` 且 tooltip 出现「已到顶格」、拖到 13 写盘 `depth=13`，浅/深色截图各一张（`_live4/slider_light.png`、`slider_dark.png`）。
 
+### 6.16 2026-12-31 下午：走子/思考提速（合并搜索）+ 全项目审阅加固（代次作废修复）
+
+- **提速（commit `ca9741b`，不改强度参数、不动 `auto_player` 随机等待）**：
+  - `engine.py` 新增 `analyze_with_pace` / `_analyze_with_pace_once`：单次搜索完成「600ms 难度探测 + 正式思考」，取代旧 `probe_position(600ms)` + `get_bestmove` 串行；恢复 MultiPV=1；`_initialize_engine` 去掉 setoption 后多余的 `sleep(0.2)`（`isready` 已同步）。
+  - `processor.py`：普通稳定闸门 `STABLE_MIN_SEC` 0.42→0.25（仍 ≥3 帧）；`screenshot.py` 连续截图间隔 0.18→0.12s；`auto_player.py` 所有随机等待保持原样（用户明确要求）。
+  - **真实 Pikafish 实测**（脚本/结果 `_live4/pace_benchmark_full.py` / `pace_benchmark_result.json`，depth=13，16 个引擎自对弈合法局面 ×2 轮 AB/BA，32 对）：引擎段均值 **2582ms → 2007ms（平均省 574.7ms，中位 593ms，-22.3%）**，**32/32 更快**；目标思考时间均值 1981 vs 1994ms 基本不变，着法完全一致 81.25%。稳定闸门实测均值 432ms → 307ms（省约 125ms），截图相位平均再省约 30ms/次检测 → 非随机部分每步合计约省 **0.73–0.75s**。
+- **全项目审阅加固（提交 `d7a53a4` 等）**：
+  - **修复 `_analysis_seq` 跨实例失效 bug**：此前 `_analysis_seq` 是实例属性，而 `result_handler_worker` 每条结果 `ChessProcess.from_context(context)` 新建实例，导致 `is_stale()` 跨请求永远 False、旧分析不按代次中止、可能推过期 MOVE_CODE。改为模块级 `_ANALYSIS_SEQ` + 锁；测试里 `__new__` 手工设 `_analysis_seq=0` 不影响判断。新增测试证明实例 B 发起新请求会立即触发实例 A 在搜索中的 `abort_check` 且只发布 B 的 MOVE_CODE。
+  - 修 `patrol.py` `tick()` 的 docstring 被 `self._refresh_interval()` 挤到语句后的问题；同步 README 与本文档（巡查/余额按钮、强度滑条、0.12s、稳定阈值、`analyze_with_pace`）。
+  - 已确认非问题：`.venv/python.exe` 会 spawn `myenv/python.exe`（pyvenv.cfg home 指向 myenv），所以任务管理器一对 Python 是同一份助手；看门狗同理。
+  - 审阅记录但未改的低优先级风险：2 个识别 worker 在 `_process_image` 内并发更新 checker/stability，锁获取顺序不严格按 capture_time（长跑实测可用，后续如需再改按帧序更新 checker）。
+- 验证：`py_compile` 通过；`unittest` **226 项 OK**。
+
 ## 7. 已知问题、限制与坑（按优先级）
 
 1. **启动慢 / 多实例风险**：机器高负载时启动可能明显变慢（2026-12-28 实测空载约 2 s 到窗口）；已加单实例锁（重复双击会弹窗提示并退出）和 `[startup]` 计时日志。排查顺序固定为：`Get-CimInstance ... main.py` 查进程 → 看当天日志最后几行（含 `[startup]`）→ `enum_win2.py` 看窗口 → `screen_dpi.py` 截图。
@@ -918,3 +931,6 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 验证：`unittest` **225 项 OK**（新增 `tests/test_engine_pace_search.py` 5 项：一次搜索完成探测+思考、提前 bestmove 不调 plan、abort 不搜索、非法局面标记、引擎死亡重试一次）；`py_compile` 通过；真实引擎对拍如上。
 - 预期每步总耗时（depth 13）：引擎段 ~1.2–3.5s（原 +0.6s 探测），检测/稳定段省 ~0.2s；随机等待仍按用户设置保留。
 
+### 2026-12-31：提速（ca9741b）+ 代次作废/文档加固推送
+
+- 本地 `ca9741b`（合并搜索提速）+ `d7a53a4`（代次作废/docstring）+ `fccfe19`（README）+ 本次 docs commit；按用户要求推送到 GitHub（SOCKS5 单命令代理，不改全局 git config、不动 v2rayN），CI 结果见随后补记。
