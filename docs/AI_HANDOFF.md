@@ -906,3 +906,15 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 - 修复（commit `e0f1743`，只改 `.github/workflows/ci.yml`）：`pip install` 增加 `mss==10.0.0`；job 级 `env: PYTHONUTF8: '1'`、`PYTHONIOENCODING: utf-8`。不改产品代码、不改本地测试。
 - 推送后 CI 结果：run `52763336231`（e0f1743）**completed success**，GitHub Actions 变绿；`ci.yml` 修复已推送到 origin/main。
 
+### 2026-12-31 15:20：走子/思考链路提速（不改强度参数、不动随机等待）
+
+- 用户反馈：滑条已拉到最左（depth 13，基础预算 2s）仍觉得走子/思考慢；要求「不修改参数，优化代码提速」，并明确 **之前设置的随机等待不要动**（`auto_player.py` 的 `CLICK_DELAY_*`/`BETWEEN_CLICKS_*`/`RESTORE_DELAY_SEC` 等保持原值，本段未改 auto_player）。
+- 改动：
+  1. **探测与正式思考合并为一次搜索**（`app/chess/engine.py` 新增 `analyze_with_pace` / `_analyze_with_pace_once`）：以前每步先 `probe_position`（MultiPV=3 单独搜 600ms）再做正式 `get_bestmove`，现在直接 `setoption MultiPV 3` + `go movetime <最大预算>`，到 `PROBE_MS` 时用当前 MultiPV 评分调 `plan(probe)` 得到目标总思考时长 `think_ms`，到点 `stop` 取回 `bestmove`；`MultiPV` 结束恢复 1；保留 aborted/unsupported/engine_died 重试一次语义；`_initialize_engine` 去掉 setoption 后无用的 `time.sleep(0.2)`（isready 已同步）。
+     - 真实 Pikafish 对拍（`_live4/pace_bench.py`，depth 13）：startpos legacy 2313ms（probe 609 + 1704）/ unified 1703ms；中局 legacy 2297ms / unified 1703ms，**每步约省 0.6s**，且选中着法与难度一致。
+  2. **`app/chess/processor.py`**：`run_analysis` 优先走 `analyze_with_pace`（在 `plan` 回调里跑 `estimate_difficulty` + `adaptive_think_ms`，日志「节奏:」追加 `引擎实耗 Nms`）；没有该方法的引擎/测试替身仍走旧的 `probe_position + get_bestmove` 两段式；`STABLE_MIN_SEC` 0.42 → 0.25（8fps 采集下 3 帧≈0.25s，仍过滤动画/抖动）。
+  3. **`app/chess/screenshot.py`**：连续截图间隔 0.18 → 0.12（约 8fps），局面检测/走子后校验更快（增量识别缓存保证静止帧开销低）。
+- 未改：滑条 ↔ depth ↔ `resolve_go_command`/`adaptive_think_ms` 参数关系、`THINK_*`/`PROBE_*` 常量、`auto_player` 随机等待与点击节奏。
+- 验证：`unittest` **225 项 OK**（新增 `tests/test_engine_pace_search.py` 5 项：一次搜索完成探测+思考、提前 bestmove 不调 plan、abort 不搜索、非法局面标记、引擎死亡重试一次）；`py_compile` 通过；真实引擎对拍如上。
+- 预期每步总耗时（depth 13）：引擎段 ~1.2–3.5s（原 +0.6s 探测），检测/稳定段省 ~0.2s；随机等待仍按用户设置保留。
+

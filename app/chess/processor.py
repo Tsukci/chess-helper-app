@@ -10,6 +10,7 @@ from app.chess.pace import (
     adaptive_think_ms,
     estimate_difficulty,
 )
+from app.chess.engine import think_range_ms
 from app.tools import utils
 from app.tools.log_config import get_logger
 from pprint import pformat
@@ -67,7 +68,7 @@ _STABILITY_LOCK = threading.Lock()
 _STABILITY = {"board": None, "since": 0.0, "frames": 0, "updated": 0.0}
 
 STABLE_MIN_FRAMES = 3            # 普通分析前：同一局面至少连续 3 帧
-STABLE_MIN_SEC = 0.42            # 普通分析前：至少稳定 0.42 秒
+STABLE_MIN_SEC = 0.25            # 普通分析前：至少稳定 0.25 秒（10fps/8fps 采集下 3 帧≈0.25s；原 0.42s 偏保守）
 FORCE_SYNC_STABLE_SEC = 1.0      # 强制同步前 / 强制同步后分析前：至少稳定 1 秒
 FORCE_SYNC_MIN_FRAMES = 5
 STABILITY_FRESH_SEC = 1.5        # 超过这么久没有新帧就认为跟踪数据过期
@@ -883,7 +884,7 @@ class ChessProcess:
                     return
 
                 # ① 局面稳定闸门：推荐所依据的局面必须已连续稳定若干帧/秒
-                #    （普通：3 帧且 ≥0.42s；强制同步后：5 帧且 ≥1.0s），过滤动画/抖动帧
+                #    （普通：3 帧且 ≥0.25s；强制同步后：5 帧且 ≥1.0s），过滤动画/抖动帧
                 if forced_sync:
                     gate_frames, gate_sec = FORCE_SYNC_MIN_FRAMES, FORCE_SYNC_STABLE_SEC
                 else:
@@ -902,31 +903,9 @@ class ChessProcess:
                 elif gate_sec >= FORCE_SYNC_STABLE_SEC:
                     logger.info(f"强制同步后局面稳定复核通过（≥{gate_sec:.1f}s），按该局面分析")
 
-                # ② 快速探测难度 → 本轮思考时间（简单的步子快、难的局面想得久）
-                probe = None
-                probe_fn = getattr(self.engine, "probe_position", None)
-                if callable(probe_fn):
-                    try:
-                        probe = probe_fn(
-                            engine_fen,
-                            is_red,
-                            use_startpos=use_startpos,
-                            probe_ms=PROBE_MS,
-                            multipv=PROBE_MULTIPV,
-                            abort_check=is_stale,
-                        )
-                    except Exception as e:
-                        logger.debug(f"难度探测异常（按默认难度处理）: {e}")
-                        probe = None
-                if is_stale():
-                    return
-                probe = probe if isinstance(probe, dict) else None
-                difficulty = estimate_difficulty(
-                    analysis_board,
-                    probe,
-                    is_red,
-                    fen=engine_fen if not use_startpos else None,
-                )
+                # ② 节奏与引擎搜索（简单局面快、难局面慢；总强度由界面强度参数决定）
+                #    优先用 analyze_with_pace：一次搜索里先探测难度、到点再决定总思考时长，
+                #    不再先单独探测 0.6s 再重新开始正式思考（每步省掉一段串行等待）。
                 engine_params = {}
                 param_getter = getattr(self.context, "get_engine_params", None)
                 if callable(param_getter):
@@ -934,32 +913,116 @@ class ChessProcess:
                         engine_params = param_getter() or {}
                     except Exception:
                         engine_params = {}
-                think_ms = adaptive_think_ms(engine_params, difficulty)
-                logger.info(
-                    f"节奏: 难度 {difficulty:.2f} → 思考 {think_ms / 1000:.1f}s "
-                    f"(probe lines={probe.get('lines') if probe else '?'}, "
-                    f"gap={probe.get('gap') if probe else '?'}, forced_sync={forced_sync})"
-                )
+                pace_state = {"difficulty": None, "think_ms": None}
 
-                # [Watchdog] 启动看门狗定时器，防止引擎计算超时卡死
-                # 设定30秒超时（比引擎内部35秒超时提前5秒panic）
+                def _plan_from_probe(probe_info):
+                    diff = estimate_difficulty(
+                        analysis_board,
+                        probe_info if isinstance(probe_info, dict) else None,
+                        is_red,
+                        fen=engine_fen if not use_startpos else None,
+                    )
+                    th = adaptive_think_ms(engine_params, diff)
+                    pace_state["difficulty"] = diff
+                    pace_state["think_ms"] = th
+                    return th
+
+                # [Watchdog] 看门狗定时器，防止引擎计算超时卡死（30 秒，早于引擎内部 35 秒兜底）
                 watchdog_timer = threading.Timer(30.0, self.engine.stop_analysis)
                 watchdog_timer.start()
-                
                 try:
-                    # 执行阻塞式分析（引擎只吃当前局面的裸 FEN，不再传历史 moves；
-                    # movetime_ms 为按难度换算好的本轮思考时间）
-                    move, fen, pvs = self.engine.get_bestmove(
-                        engine_fen,
-                        is_red,
-                        callback, 
-                        use_startpos=use_startpos,
-                        is_newgame=is_newgame, 
-                        moves=None,
-                        multipv=1,
-                        abort_check=is_stale,
-                        movetime_ms=think_ms,
-                    )
+                    analyze_pace = getattr(self.engine, "analyze_with_pace", None)
+                    if callable(analyze_pace):
+                        try:
+                            max_think_ms = int(think_range_ms(engine_params)[1])
+                        except Exception:
+                            max_think_ms = 9000
+                        res = analyze_pace(
+                            engine_fen,
+                            is_red,
+                            use_startpos=use_startpos,
+                            is_newgame=is_newgame,
+                            display_callback=callback,
+                            abort_check=is_stale,
+                            probe_ms=PROBE_MS,
+                            multipv=PROBE_MULTIPV,
+                            max_ms=max_think_ms,
+                            plan=_plan_from_probe,
+                        ) or {}
+                        move = res.get("move", "") or ""
+                        fen = res.get("fen", "") or ""
+                        pvs = res.get("pvs") or []
+                        probe = res.get("probe")
+                        probe = probe if isinstance(probe, dict) else None
+                        difficulty = pace_state["difficulty"]
+                        if difficulty is None:
+                            difficulty = estimate_difficulty(
+                                analysis_board,
+                                probe,
+                                is_red,
+                                fen=engine_fen if not use_startpos else None,
+                            )
+                        think_ms = pace_state["think_ms"] or res.get("think_ms") or 0
+                        if not think_ms:
+                            think_ms = adaptive_think_ms(engine_params, difficulty)
+                        logger.info(
+                            f"节奏: 难度 {difficulty:.2f} → 思考 {think_ms / 1000:.1f}s "
+                            f"(probe lines={probe.get('lines') if probe else '?'}, "
+                            f"gap={probe.get('gap') if probe else '?'}, forced_sync={forced_sync}, "
+                            f"引擎实耗 {res.get('elapsed_ms', 0)}ms)"
+                        )
+                        if res.get("aborted"):
+                            logger.debug(f"丢弃过期分析结果: {move}")
+                            return
+                        if res.get("unsupported"):
+                            logger.warning(
+                                f"引擎拒绝该局面（非法/不受支持，如非行棋方可吃将），跳过分析: {verify_fen}"
+                            )
+                            return
+                    else:
+                        # 兼容没有 analyze_with_pace 的引擎/测试替身：老的「探测 + 正式思考」两段式
+                        probe = None
+                        probe_fn = getattr(self.engine, "probe_position", None)
+                        if callable(probe_fn):
+                            try:
+                                probe = probe_fn(
+                                    engine_fen,
+                                    is_red,
+                                    use_startpos=use_startpos,
+                                    probe_ms=PROBE_MS,
+                                    multipv=PROBE_MULTIPV,
+                                    abort_check=is_stale,
+                                )
+                            except Exception as e:
+                                logger.debug(f"难度探测异常（按默认难度处理）: {e}")
+                                probe = None
+                        if is_stale():
+                            return
+                        probe = probe if isinstance(probe, dict) else None
+                        difficulty = estimate_difficulty(
+                            analysis_board,
+                            probe,
+                            is_red,
+                            fen=engine_fen if not use_startpos else None,
+                        )
+                        think_ms = adaptive_think_ms(engine_params, difficulty)
+                        logger.info(
+                            f"节奏: 难度 {difficulty:.2f} → 思考 {think_ms / 1000:.1f}s "
+                            f"(probe lines={probe.get('lines') if probe else '?'}, "
+                            f"gap={probe.get('gap') if probe else '?'}, forced_sync={forced_sync})"
+                        )
+                        # 执行阻塞式分析（引擎只吃当前局面的裸 FEN，movetime_ms 为按难度换算的思考时间）
+                        move, fen, pvs = self.engine.get_bestmove(
+                            engine_fen,
+                            is_red,
+                            callback,
+                            use_startpos=use_startpos,
+                            is_newgame=is_newgame,
+                            moves=None,
+                            multipv=1,
+                            abort_check=is_stale,
+                            movetime_ms=think_ms,
+                        )
                 finally:
                     # 无论成功或异常，必须取消定时器
                     watchdog_timer.cancel()

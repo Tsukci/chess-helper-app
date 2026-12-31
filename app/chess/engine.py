@@ -476,8 +476,7 @@ class ChessEngine:
 
         self._send_command(f'setoption name Threads value {self.threads}')
         self._send_command(f'setoption name Hash value {self.hash_size}')
-        time.sleep(0.2)
-
+        # isready 会等引擎把队列里的命令全部处理完才回 readyok，无需额外 sleep
         self._send_command('isready')
         lines = self._wait_for_response('readyok', timeout=5)
         if not any('readyok' in ln for ln in lines):
@@ -713,6 +712,192 @@ class ChessEngine:
             
         finally:
             # 确保释放锁
+            self.analysis_lock.release()
+
+    def analyze_with_pace(self, fen: str, side: bool, *, use_startpos: bool = True,
+                          is_newgame: bool = False, display_callback: Optional[Callable] = None,
+                          abort_check: Optional[Callable[[], bool]] = None,
+                          probe_ms: int = PROBE_MS, multipv: int = PROBE_MULTIPV,
+                          max_ms: int = DEFAULT_MOVETIME_MS,
+                          plan: Optional[Callable[[dict], int]] = None) -> dict:
+        """一次搜索同时完成「难度探测 + 正式思考」，替代 probe_position + get_bestmove 两段串行。
+
+        引擎一上来就以 MultiPV 起步搜索（最长预算 max_ms）；到 probe_ms 时用当前 MultiPV
+        评分调用 plan(probe) 得到本轮目标思考时间（从开始计时的总毫秒），到点发 stop 取回
+        bestmove。这样探测不再额外占用一段独立搜索时间，总耗时 = 目标思考时间而不是
+        「探测 0.6s + 正式思考」。
+
+        返回 dict：move / fen / pvs / probe / think_ms / elapsed_ms / aborted /
+        unsupported / engine_died / lines。
+        """
+        try:
+            max_ms = int(max(300, min(MOVETIME_MAX_MS, int(max_ms))))
+        except (TypeError, ValueError):
+            max_ms = DEFAULT_MOVETIME_MS
+        res = self._analyze_with_pace_once(
+            fen, side, use_startpos=use_startpos, is_newgame=is_newgame,
+            display_callback=display_callback, abort_check=abort_check,
+            probe_ms=probe_ms, multipv=multipv, max_ms=max_ms, plan=plan,
+        )
+        # 引擎在搜索中意外退出（极端局面/内部错误等）：重启后重试一次（与 get_bestmove 一致）
+        if (res.get("engine_died") and not res.get("move")
+                and not res.get("unsupported") and not res.get("aborted")):
+            logger.warning("引擎在分析中意外退出，重启后重试一次")
+            if self._ensure_alive():
+                retry = self._analyze_with_pace_once(
+                    fen, side, use_startpos=use_startpos, is_newgame=is_newgame,
+                    display_callback=display_callback, abort_check=abort_check,
+                    probe_ms=probe_ms, multipv=multipv, max_ms=max_ms, plan=plan,
+                )
+                if retry.get("unsupported"):
+                    self._remember_rejected_fen(retry.get("fen", ""))
+                    logger.warning(f"引擎重试后仍拒绝该局面，跳过分析: {retry.get('fen', '')}")
+                    retry["move"] = ""
+                    return retry
+                return retry
+        return res
+
+    def _analyze_with_pace_once(self, fen: str, side: bool, *, use_startpos: bool,
+                                is_newgame: bool, display_callback: Optional[Callable],
+                                abort_check: Optional[Callable[[], bool]],
+                                probe_ms: int, multipv: int, max_ms: int,
+                                plan: Optional[Callable[[dict], int]]) -> dict:
+        result = {"move": "", "fen": "", "pvs": [], "probe": None, "think_ms": 0,
+                  "elapsed_ms": 0, "aborted": False, "unsupported": False,
+                  "engine_died": False, "lines": []}
+        mpv = max(2, int(multipv or PROBE_MULTIPV))
+        fen_string = ''
+        if fen:
+            fen_string = fen + ' ' + ('w' if side else 'b')
+        result["fen"] = fen_string
+
+        if not self.analysis_lock.acquire(blocking=False):
+            self._send_command('stop')
+            self.analysis_lock.acquire()
+        try:
+            if abort_check is not None and abort_check():
+                result["aborted"] = True
+                return result
+            if not self._ensure_alive():
+                raise RuntimeError("引擎未初始化或启动失败")
+            if fen_string and fen_string in self._rejected_fens:
+                logger.warning(f"跳过已知被引擎拒绝的非法局面: {fen_string}")
+                return result
+
+            self._send_command('stop')
+            if display_callback:
+                display_callback(Message(MessageType.STATUS, MessageContent.ENGINE_THINKING))
+            if is_newgame:
+                self.new_game()
+
+            self._send_command(f'setoption name MultiPV value {mpv}')
+            self._position(fen_string, use_startpos=use_startpos, moves=None)
+            self._drain_line_queue()
+            q = self._line_queue
+            if q is None:
+                return result
+
+            t0 = time.monotonic()
+            probe_at = max(0.0, float(probe_ms)) / 1000.0
+            max_sec = max_ms / 1000.0
+            deadline = t0 + max_sec + 1.5      # 兜底硬截止（正常引擎会自己按 movetime 返回）
+            self._send_command(f'go movetime {max_ms}')
+
+            lines: List[str] = []
+            pvs: dict = {}
+            best_move = ''
+            probe_info = None
+            think_sec: Optional[float] = None
+            stop_sent = False
+            stop_deadline = 0.0
+
+            while True:
+                now = time.monotonic()
+                elapsed = now - t0
+                if abort_check is not None and abort_check():
+                    result["aborted"] = True
+                    if self.process is not None and self.process.poll() is None:
+                        self._send_command('stop')
+                    break
+                if think_sec is None and elapsed >= probe_at:
+                    # 探测点：用当前 MultiPV 评分估算难度 → 本轮目标思考时间
+                    probe_info = parse_multipv_scores(lines, mpv)
+                    try:
+                        planned_ms = int(plan(probe_info)) if callable(plan) else max_ms
+                    except Exception as e:
+                        logger.debug(f"节奏计划计算失败（按最大预算处理）: {e}")
+                        planned_ms = max_ms
+                    think_sec = max(probe_at, min(max_sec, max(0, planned_ms) / 1000.0))
+                if think_sec is not None and not stop_sent and elapsed >= think_sec:
+                    self._send_command('stop')
+                    stop_sent = True
+                    stop_deadline = now + 1.5
+                if stop_sent and now >= stop_deadline:
+                    break
+                if now >= deadline:
+                    break
+                try:
+                    output = q.get(timeout=0.02)
+                except queue.Empty:
+                    if self._eof_event.is_set():
+                        result["engine_died"] = True
+                        break
+                    continue
+                if output is None:
+                    result["engine_died"] = True
+                    break
+                if not output:
+                    continue
+                lines.append(output)
+                if output.startswith('info') and ' multipv ' in output and ' pv ' in output:
+                    try:
+                        parts = output.split()
+                        if 'multipv' in parts:
+                            mid = int(parts[parts.index('multipv') + 1])
+                        else:
+                            mid = 1
+                        pv_start = parts.index('pv') + 1
+                        pv_str = " ".join(parts[pv_start:])
+                        if mid != -1:
+                            pvs[mid] = {'multipv': mid, 'pv_str': pv_str}
+                    except Exception:
+                        pass
+                if "bestmove" in output:
+                    best_move = output
+                    break
+
+            # 恢复 MultiPV=1（进程在的话），免得影响后续分析
+            try:
+                if self.process is not None and self.process.poll() is None:
+                    self._send_command('setoption name MultiPV value 1')
+            except Exception:
+                pass
+
+            result["lines"] = lines
+            result["probe"] = probe_info
+            result["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            if not lines and (self._eof_event.is_set() or self.process is None
+                              or self.process.poll() is not None):
+                result["engine_died"] = True
+            if self._is_unsupported_position_error(lines):
+                result["unsupported"] = True
+                self._remember_rejected_fen(fen_string)
+                self._ensure_alive()
+                result["move"] = ""
+            if best_move and not result["unsupported"]:
+                idx = best_move.find('bestmove')
+                tokens = best_move[idx + len('bestmove'):].strip().split()
+                mv = tokens[0] if tokens else ''
+                if mv.startswith('(') or mv == '0000' or not mv or not mv[0].isalpha():
+                    mv = ''
+                result["move"] = mv
+            result["pvs"] = [
+                pvs[k]['pv_str'].split()[0]
+                for k in sorted(pvs) if pvs[k].get('pv_str')
+            ]
+            result["think_ms"] = int(think_sec * 1000) if think_sec is not None else result["elapsed_ms"]
+            return result
+        finally:
             self.analysis_lock.release()
 
     def probe_position(self, fen: str, side: bool, *, use_startpos: bool = True,

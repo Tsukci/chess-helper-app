@@ -226,8 +226,8 @@ class ChessCaptureManager:
         
         return False
 
-    def _continuous_capture_worker(self, interval=0.18):
-        """连续截图线程：每0.18秒截取一次棋盘送入识别队列（复用 mss 实例减少每帧开销）"""
+    def _continuous_capture_worker(self, interval=0.12):
+        """连续截图线程：每 0.12 秒截取一次棋盘送入识别队列（约 8fps，复用 mss 实例减少每帧开销）"""
         sct = None
         try:
             sct = mss.mss()
